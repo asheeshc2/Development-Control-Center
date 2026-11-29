@@ -24,7 +24,7 @@
 - n8n workflow is active; outbox delivery is at-least-once. Downstream notification nodes (email/chat) need destination accounts and credentials.
 - Obsidian export path is /opt/obsidian-vault/AI-Development-Control-Center.
 - HTTP is still used between dashboard and API. Do not port-forward the services. HTTPS/reverse-proxy deployment and secure-cookie mode remain to be completed before untrusted-network access.
-- Versioned database migrations, scheduled encrypted backups and a restore drill remain to be implemented. A manual backup script now creates and verifies custom-format dumps with SHA-256 checksums and 14-day retention.
+- Versioned database migrations, encrypted backups and a restore drill remain to be implemented. Daily 02:30 Asia/Kolkata PostgreSQL backups are scheduled; the script verifies custom-format dumps with SHA-256 checksums and 14-day retention.
 - Hermes automatic callbacks, cancellation propagation and live event streaming remain outstanding; status synchronization uses automatic 20-second polling plus a manual dashboard action.
 - GitHub remote and CI are configured, but PR creation/review/status integration and branch protection are not yet connected.
 - Hermes model usage is imported automatically for Kanban sessions in this repository's worktrees; provider-specific cost values may be unavailable or marked included.
