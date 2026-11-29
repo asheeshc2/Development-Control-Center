@@ -1,9 +1,10 @@
-import importlib.util, json, tempfile, threading, unittest, urllib.request, urllib.error
+import importlib.util, json, tempfile, threading, unittest, urllib.request, urllib.error, sys
 from unittest.mock import patch
 import subprocess
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 API_PATH=Path(__file__).resolve().parents[1]/"apps/control-center-api/server.py"
+sys.path.insert(0,str(API_PATH.parent))
 spec=importlib.util.spec_from_file_location("cc_server",API_PATH); api=importlib.util.module_from_spec(spec); spec.loader.exec_module(api)
 class Flow(unittest.TestCase):
  @classmethod

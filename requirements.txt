@@ -1,1 +1,1 @@
-# Standard-library MVP; PostgreSQL driver and framework are added in the PostgreSQL/Hermes integration phase.
+psycopg[binary]>=3.2,<4

@@ -7,7 +7,6 @@ import os
 import re
 import secrets
 import shutil
-import sqlite3
 import subprocess
 import threading
 import time
@@ -17,6 +16,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
+from database import connect as db_connect, columns, IS_POSTGRES, INTEGRITY_ERRORS
 
 ROOT = Path(__file__).resolve().parents[2]
 DB = Path(os.environ.get("CC_DB_PATH", ROOT / "data" / "control-center.db"))
@@ -39,41 +39,45 @@ LOGIN_FAILURES = {}
 RATE_LIMIT = 5
 RATE_WINDOW = 15 * 60
 
+def connect(db_path=None):
+    return db_connect(db_path or DB)
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
-def connect():
-    c = sqlite3.connect(DB, timeout=15)
-    c.row_factory = sqlite3.Row
-    c.execute("PRAGMA foreign_keys=ON")
-    c.execute("PRAGMA journal_mode=WAL")
-    return c
-
 def init():
-    with connect() as c:
+    with connect(DB) as c:
         c.executescript("""
         CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,description TEXT DEFAULT '',status TEXT NOT NULL DEFAULT 'active',created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS roles(id TEXT PRIMARY KEY,name TEXT NOT NULL,description TEXT NOT NULL,skills TEXT NOT NULL,created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),title TEXT NOT NULL,description TEXT DEFAULT '',status TEXT NOT NULL DEFAULT 'queued',priority TEXT NOT NULL DEFAULT 'normal',role_id TEXT REFERENCES roles(id),result TEXT DEFAULT '',created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,task_id TEXT REFERENCES tasks(id),kind TEXT NOT NULL,message TEXT NOT NULL,created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS admin_users(id TEXT PRIMARY KEY,username TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,password_salt TEXT NOT NULL,created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,username TEXT NOT NULL,csrf_hash TEXT NOT NULL,created_at REAL NOT NULL,expires_at REAL NOT NULL,csrf_token TEXT);
+        CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,username TEXT NOT NULL,csrf_hash TEXT NOT NULL,created_at DOUBLE PRECISION NOT NULL,expires_at DOUBLE PRECISION NOT NULL,csrf_token TEXT);
         CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id),orchestrator TEXT NOT NULL DEFAULT 'hermes',status TEXT NOT NULL DEFAULT 'pending',role_id TEXT REFERENCES roles(id),model TEXT,started_at TEXT,finished_at TEXT,result TEXT DEFAULT '',error TEXT DEFAULT '',created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id),run_id TEXT REFERENCES runs(id),action TEXT NOT NULL,target_ref TEXT NOT NULL,description TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',requested_by TEXT NOT NULL,decided_by TEXT,decision_note TEXT,created_at TEXT NOT NULL,decided_at TEXT);
         CREATE TABLE IF NOT EXISTS audit_events(id TEXT PRIMARY KEY,actor TEXT NOT NULL,action TEXT NOT NULL,entity_type TEXT NOT NULL,entity_id TEXT,details TEXT NOT NULL DEFAULT '{}',created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS role_skills(role_id TEXT NOT NULL REFERENCES roles(id),skill TEXT NOT NULL,PRIMARY KEY(role_id,skill));
+        CREATE TABLE IF NOT EXISTS agent_profiles(profile_id TEXT PRIMARY KEY,role_id TEXT REFERENCES roles(id),model TEXT,enabled INTEGER NOT NULL DEFAULT 1,description TEXT NOT NULL DEFAULT '',capabilities TEXT NOT NULL DEFAULT '[]',created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS usage_records(id TEXT PRIMARY KEY,task_id TEXT REFERENCES tasks(id),run_id TEXT REFERENCES runs(id),provider TEXT NOT NULL,model TEXT NOT NULL,input_tokens BIGINT,output_tokens BIGINT,cost_usd DOUBLE PRECISION,usage_source TEXT NOT NULL DEFAULT 'reported',recorded_at TEXT NOT NULL,details TEXT NOT NULL DEFAULT '{}');
+        CREATE TABLE IF NOT EXISTS webhook_events(id TEXT PRIMARY KEY,source TEXT NOT NULL,event_id TEXT NOT NULL,payload TEXT NOT NULL,created_at TEXT NOT NULL,processed_at TEXT,UNIQUE(source,event_id));
+        CREATE TABLE IF NOT EXISTS connector_configs(name TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'not_configured',last_checked TEXT,detail TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,event_type TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,next_attempt_at TEXT,created_at TEXT NOT NULL,sent_at TEXT,last_error TEXT);
         """)
-        approval_columns = {row["name"] for row in c.execute("PRAGMA table_info(approvals)")}
+        approval_columns = columns(c, "approvals")
         if "target_ref" not in approval_columns:
             c.execute("ALTER TABLE approvals ADD COLUMN target_ref TEXT NOT NULL DEFAULT ''")
-        task_columns = {row["name"] for row in c.execute("PRAGMA table_info(tasks)")}
+        for col in ("consumed_at", "consumed_by"):
+            if col not in approval_columns:
+                c.execute("ALTER TABLE approvals ADD COLUMN "+col+" TEXT")
+        task_columns = columns(c, "tasks")
         if "hermes_task_id" not in task_columns:
             c.execute("ALTER TABLE tasks ADD COLUMN hermes_task_id TEXT")
-        run_columns = {row["name"] for row in c.execute("PRAGMA table_info(runs)")}
+        run_columns = columns(c, "runs")
         if "external_id" not in run_columns:
             c.execute("ALTER TABLE runs ADD COLUMN external_id TEXT")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_active_task ON runs(task_id) WHERE status IN ('pending','dispatching','queued','running')")
-        session_columns = {row["name"] for row in c.execute("PRAGMA table_info(sessions)")}
+        session_columns = columns(c, "sessions")
         if "csrf_token" not in session_columns:
             c.execute("ALTER TABLE sessions ADD COLUMN csrf_token TEXT")
         if c.execute("SELECT count(*) FROM roles").fetchone()[0] == 0:
@@ -145,14 +149,14 @@ def hermes_status_to_local(status):
     }.get(status)
 
 def admin_exists():
-    with connect() as c:
+    with connect(DB) as c:
         return c.execute("SELECT 1 FROM admin_users LIMIT 1").fetchone() is not None
 
 def create_session(username):
     token = secrets.token_urlsafe(40)
     csrf = secrets.token_urlsafe(32)
     created = time.time()
-    with connect() as c:
+    with connect(DB) as c:
         c.execute("DELETE FROM sessions WHERE expires_at < ?", (created,))
         c.execute("INSERT INTO sessions(token_hash,username,csrf_hash,created_at,expires_at,csrf_token) VALUES(?,?,?,?,?,?)", (
             hashlib.sha256(token.encode()).hexdigest(), username,
@@ -223,7 +227,7 @@ class Handler(BaseHTTPRequestHandler):
         if not token:
             return None
         token_hash = hashlib.sha256(token.encode()).hexdigest()
-        with connect() as c:
+        with connect(DB) as c:
             row = c.execute(
                 "SELECT username,csrf_hash,csrf_token,expires_at FROM sessions WHERE token_hash=?",
                 (token_hash,)
@@ -292,7 +296,7 @@ class Handler(BaseHTTPRequestHandler):
         if p.startswith("/api/"):
             if not self.require_auth():
                 return
-        with connect() as c:
+        with connect(DB) as c:
             if p == "/api/projects":
                 return self.send(200, [dict(x) for x in c.execute("SELECT * FROM projects ORDER BY created_at DESC")])
             if p == "/api/roles":
@@ -354,7 +358,7 @@ class Handler(BaseHTTPRequestHandler):
                 if len(password) < 12 or len(password) > 256:
                     return self.send(400, {"error": "password_must_be_12_to_256_characters"})
                 salt = secrets.token_bytes(16)
-                with connect() as c:
+                with connect(DB) as c:
                     c.execute("BEGIN IMMEDIATE")
                     if c.execute("SELECT 1 FROM admin_users LIMIT 1").fetchone():
                         c.commit()
@@ -376,7 +380,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.rate_limited(ip):
                 return self.send(429, {"error": "too_many_attempts_try_later"},
                     [("Retry-After", str(RATE_WINDOW))])
-            with connect() as c:
+            with connect(DB) as c:
                 row = c.execute("SELECT username,password_hash,password_salt FROM admin_users LIMIT 1").fetchone()
             if not row:
                 return self.send(409, {"error": "setup_required"})
@@ -393,7 +397,7 @@ class Handler(BaseHTTPRequestHandler):
             session = self.require_auth(write=True)
             if not session:
                 return
-            with connect() as c:
+            with connect(DB) as c:
                 c.execute("DELETE FROM sessions WHERE token_hash=?", (session["token_hash"],))
             return self.send(200, {"ok": True, "logged_out": True}, [self.clear_cookie()])
         session = self.require_auth(write=True)
@@ -409,7 +413,7 @@ class Handler(BaseHTTPRequestHandler):
                 raw = hermes_cli(["kanban", "--board", HERMES_BOARD, "list", "--json"])
                 cards = parse_json_output(raw)
                 changed = 0
-                with connect() as c:
+                with connect(DB) as c:
                     for card in cards if isinstance(cards, list) else []:
                         external_id = card.get("id")
                         local = hermes_status_to_local(card.get("status"))
@@ -427,7 +431,7 @@ class Handler(BaseHTTPRequestHandler):
                             changed += 1
                         terminal = card.get("status") in ("done", "blocked", "archived")
                         c.execute("UPDATE runs SET status=?,finished_at=CASE WHEN ? THEN COALESCE(finished_at,?) ELSE finished_at END WHERE task_id=? AND external_id=?",
-                            (card.get("status"), 1 if terminal else 0, stamp_sync, row["id"], external_id))
+                            (card.get("status"), bool(terminal), stamp_sync, row["id"], external_id))
                 return self.send(200, {"ok": True, "cards_seen": len(cards) if isinstance(cards,list) else 0, "tasks_updated": changed})
             except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
                 return self.send(502, {"error": "hermes_sync_failed", "detail": str(e)[:1000]})
@@ -435,7 +439,7 @@ class Handler(BaseHTTPRequestHandler):
             dispatch_bits = p.strip("/").split("/")
             if len(dispatch_bits) == 4 and dispatch_bits[:2] == ["api", "tasks"] and dispatch_bits[3] == "dispatch":
                 task_id = dispatch_bits[2]
-                with connect() as c:
+                with connect(DB) as c:
                     task = c.execute("SELECT t.*,p.name project_name,r.name role_name,r.description role_description FROM tasks t JOIN projects p ON p.id=t.project_id LEFT JOIN roles r ON r.id=t.role_id WHERE t.id=?", (task_id,)).fetchone()
                     if not task:
                         return self.send(404, {"error": "task_not_found"})
@@ -472,7 +476,7 @@ class Handler(BaseHTTPRequestHandler):
                     external_id = card.get("id")
                     if not external_id:
                         raise ValueError("Hermes response did not include a task id")
-                    with connect() as c:
+                    with connect(DB) as c:
                         c.execute("UPDATE tasks SET hermes_task_id=?,updated_at=? WHERE id=?", (external_id,now(),task_id))
                         c.execute("UPDATE runs SET status=?,external_id=?,result=? WHERE id=?",
                             (card.get("status","queued"),external_id,json.dumps(card),run_id))
@@ -481,12 +485,12 @@ class Handler(BaseHTTPRequestHandler):
                         c.commit()
                     return self.send(202, {"id":task_id,"run_id":run_id,"status":card.get("status","queued"),"hermes_task_id":external_id})
                 except (RuntimeError,ValueError,subprocess.TimeoutExpired) as e:
-                    with connect() as c:
+                    with connect(DB) as c:
                         c.execute("UPDATE runs SET status='failed',error=?,finished_at=? WHERE id=?", (str(e)[:3000],now(),run_id))
                         audit(c,session["username"],"task.dispatch_failed","task",task_id,{"error":str(e)[:1000]})
                         c.commit()
                     return self.send(502, {"error":"hermes_dispatch_failed","detail":str(e)[:1000]})
-            with connect() as c:
+            with connect(DB) as c:
                 if p == "/api/projects":
                     name_value = b.get("name")
                     description = b.get("description", "")
@@ -546,7 +550,7 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()), task_id, "approval.requested", "Approval requested: " + action, stamp))
                     c.commit()
                     return self.send(201, {"id": aid, "status": "pending"})
-        except sqlite3.IntegrityError as e:
+        except INTEGRITY_ERRORS as e:
             return self.send(400, {"error": "invalid_reference", "detail": str(e)})
         self.send(404, {"error": "not_found"})
 
@@ -565,7 +569,7 @@ class Handler(BaseHTTPRequestHandler):
             decision = b.get("status")
             if decision not in ("approved", "rejected"):
                 return self.send(400, {"error": "approval_status_must_be_approved_or_rejected"})
-            with connect() as c:
+            with connect(DB) as c:
                 cur = c.execute("UPDATE approvals SET status=?,decided_by=?,decision_note=?,decided_at=? WHERE id=? AND status='pending'",
                     (decision, session["username"], str(b.get("decision_note", "")), now(), aid))
                 if not cur.rowcount:
@@ -589,7 +593,7 @@ class Handler(BaseHTTPRequestHandler):
             "completed": set(),
             "cancelled": set(),
         }
-        with connect() as c:
+        with connect(DB) as c:
             current = c.execute("SELECT status,result FROM tasks WHERE id=?", (tid,)).fetchone()
             if not current:
                 return self.send(404, {"error": "task_not_found"})
@@ -607,6 +611,7 @@ class Handler(BaseHTTPRequestHandler):
             c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()), tid, "task." + status,
                 b.get("message", "Task status changed to " + status), now()))
             audit(c, session["username"], "task.status_changed", "task", tid, {"status": status})
+            c.commit()
         self.send(200, {"id": tid, "status": status})
 
     def do_DELETE(self):
