@@ -24,3 +24,12 @@ Important: approval records are scoped and audited, but sensitive-action enforce
 - All dispatched work currently uses the existing default Hermes profile.
 - PostgreSQL, n8n, GitHub, Obsidian, model usage analytics and CI remain future integration work.
 - The current servers use HTTP. Do not publish/port-forward the dashboard or API.
+
+## Integrations
+
+- Use Export to Obsidian on a project or task to write a Markdown note into the configured vault folder.
+- Sync Hermes profiles, then map existing profiles to specialist roles. Unmapped roles use the configured default profile.
+- The n8n webhook receives project/task/approval events from a PostgreSQL outbox. Delivery retries automatically; the dashboard can also flush pending events.
+- Model usage is imported from Hermes state.db for Kanban sessions whose worktrees belong to this repository. Additional providers can POST actual token/cost records to /api/usage. The dashboard does not invent costs when the provider marks them included or unknown.
+- Hermes task status is polled in the background every 20 seconds; manual Sync Hermes remains available.
+- PostgreSQL backups: scripts/backup_postgres.sh. Restore is destructive and requires CONFIRM_RESTORE=YES.

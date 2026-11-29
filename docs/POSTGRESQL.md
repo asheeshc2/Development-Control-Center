@@ -36,3 +36,7 @@ Load data/control-center.env before running either command. The current administ
 - The SQLite source database is retained; it has not been deleted.
 - A versioned schema-migration framework and tested backup/restore automation remain release work.
 - Do not publish port 55432. It is bound to loopback.
+
+## Backups
+
+Use scripts/backup_postgres.sh to create a verified custom-format dump with a SHA-256 sidecar and 14-day retention. Restore is destructive and requires CONFIRM_RESTORE=YES; see docs/BACKUP_RESTORE.md. Scheduling and a restore drill remain outstanding.

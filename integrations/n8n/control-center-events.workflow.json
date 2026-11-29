@@ -1,0 +1,81 @@
+{
+  "name": "AI Development Control Center — Events",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ai-development-control-center/events",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "1e2d91e2-0d90-4b89-9e56-8e5bb0d6d4a1",
+      "name": "Control Center Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -420,
+        0
+      ],
+      "webhookId": "cc-events-ingress-2026"
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $json.body ?? $json;\nreturn [{ json: { ok: true, source: body.source ?? 'unknown', event: body.event ?? 'received', receivedAt: new Date().toISOString(), payload: body } }];"
+      },
+      "id": "1e2d91e2-0d90-4b89-9e56-8e5bb0d6d4a2",
+      "name": "Normalize Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -160,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "1e2d91e2-0d90-4b89-9e56-8e5bb0d6d4a3",
+      "name": "Acknowledge Event",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        100,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Control Center Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Event": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "pinData": {},
+  "tags": [],
+  "id": "cc-control-center-events-2026"
+}

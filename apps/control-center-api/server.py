@@ -8,9 +8,12 @@ import re
 import secrets
 import shutil
 import subprocess
+import sqlite3
 import threading
 import time
 import uuid
+import urllib.request
+import urllib.error
 from datetime import datetime, timezone, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,6 +48,173 @@ def connect(db_path=None):
 def now():
     return datetime.now(timezone.utc).isoformat()
 
+def safe_slug(value):
+    value = re.sub(r"[^A-Za-z0-9._-]+", "-", str(value)).strip("-._")
+    return (value[:72] or "item")
+
+def obsidian_note_path(kind, identifier, title):
+    vault = Path(os.environ.get("CC_OBSIDIAN_VAULT", "/opt/obsidian-vault")).expanduser().resolve()
+    folder = safe_slug(os.environ.get("CC_OBSIDIAN_FOLDER", "AI-Development-Control-Center"))
+    target_dir = (vault / folder).resolve()
+    if target_dir == vault or vault not in target_dir.parents:
+        raise ValueError("invalid_obsidian_folder")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"{safe_slug(title)}-{identifier[:8]}.md"
+    target = (target_dir / filename).resolve()
+    if target_dir not in target.parents:
+        raise ValueError("invalid_obsidian_path")
+    return target
+
+def write_obsidian_note(kind, identifier, title, content):
+    target = obsidian_note_path(kind, identifier, title)
+    temp = target.with_suffix(target.suffix + ".tmp")
+    temp.write_text(content, encoding="utf-8")
+    os.replace(temp, target)
+    return str(target)
+
+def enqueue_outbox(conn, event_type, payload):
+    event_id = str(uuid.uuid4())
+    event = {"source":"control-center","event":event_type,"event_id":event_id,"occurred_at":now(),"data":payload}
+    conn.execute("INSERT INTO outbox(id,event_type,payload,status,attempts,created_at) VALUES(?,?,?,'pending',0,?)",
+        (event_id,event_type,json.dumps(event,ensure_ascii=False),now()))
+    return event_id
+
+def deliver_outbox_batch(limit=20):
+    webhook = os.environ.get("CC_N8N_WEBHOOK_URL", "")
+    if not webhook:
+        return {"sent":0,"pending":0,"configured":False}
+    sent = 0
+    with connect(DB) as c:
+        rows = c.execute("SELECT id,payload,attempts FROM outbox WHERE status='pending' AND (next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY created_at LIMIT ?",(now(),limit)).fetchall()
+    for row in rows:
+        try:
+            request = urllib.request.Request(webhook,data=row["payload"].encode(),headers={"Content-Type":"application/json","X-Event-ID":row["id"]},method="POST")
+            with urllib.request.urlopen(request,timeout=8) as response:
+                if not 200 <= response.status < 300:
+                    raise RuntimeError("n8n returned HTTP "+str(response.status))
+            with connect(DB) as c:
+                c.execute("UPDATE outbox SET status='sent',sent_at=?,last_error=NULL WHERE id=? AND status='pending'",(now(),row["id"]))
+                c.commit()
+            sent += 1
+        except Exception as e:
+            attempts = row["attempts"] + 1
+            delay = min(3600, 15 * (2 ** min(attempts,8)))
+            next_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+            with connect(DB) as c:
+                c.execute("UPDATE outbox SET attempts=?,next_attempt_at=?,last_error=? WHERE id=? AND status='pending'",
+                    (attempts,next_at,str(e)[:1000],row["id"]))
+                c.commit()
+    with connect(DB) as c:
+        pending = c.execute("SELECT count(*) FROM outbox WHERE status='pending'").fetchone()[0]
+    return {"sent":sent,"pending":pending,"configured":True}
+
+def outbox_worker():
+    while True:
+        try:
+            deliver_outbox_batch()
+        except Exception:
+            pass
+        threading.Event().wait(5)
+
+def sync_hermes_board():
+    raw = hermes_cli(["kanban","--board",HERMES_BOARD,"list","--json"])
+    cards = parse_json_output(raw)
+    changed = 0
+    with connect(DB) as c:
+        for card in cards if isinstance(cards,list) else []:
+            external_id = card.get("id")
+            local = hermes_status_to_local(card.get("status"))
+            if not external_id or not local:
+                continue
+            row = c.execute("SELECT id,status FROM tasks WHERE hermes_task_id=?", (external_id,)).fetchone()
+            if not row:
+                continue
+            stamp_sync = now()
+            if row["status"] != local:
+                c.execute("UPDATE tasks SET status=?,updated_at=? WHERE id=?", (local,stamp_sync,row["id"]))
+                c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()),row["id"],
+                    "task."+local,"Hermes status synchronized: "+str(card.get("status")),stamp_sync))
+                audit(c,"hermes","task.status_synced","task",row["id"],{"hermes_task_id":external_id,"status":card.get("status")})
+                enqueue_outbox(c,"task.status_synced",{"task_id":row["id"],"hermes_task_id":external_id,"status":card.get("status")})
+                changed += 1
+            terminal = card.get("status") in ("done","blocked","archived")
+            c.execute("UPDATE runs SET status=?,finished_at=CASE WHEN ? THEN COALESCE(finished_at,?) ELSE finished_at END WHERE task_id=? AND external_id=?",
+                (card.get("status"),bool(terminal),stamp_sync,row["id"],external_id))
+        c.commit()
+    return {"ok":True,"cards_seen":len(cards) if isinstance(cards,list) else 0,"tasks_updated":changed}
+
+def hermes_sync_worker():
+    interval = max(10,int(os.environ.get("CC_HERMES_SYNC_INTERVAL","20")))
+    while True:
+        try:
+            with connect(DB) as c:
+                pending = c.execute("SELECT count(*) FROM tasks WHERE hermes_task_id IS NOT NULL").fetchone()[0]
+            if pending:
+                sync_hermes_board()
+        except Exception:
+            pass
+        threading.Event().wait(interval)
+
+def sync_hermes_usage():
+    state_path = Path(os.environ.get("CC_HERMES_STATE_DB","/root/.hermes/state.db"))
+    if not state_path.is_file():
+        return {"synced":0,"matched_tasks":0,"available":False}
+    src = sqlite3.connect("file:"+str(state_path)+"?mode=ro",uri=True,timeout=5)
+    src.row_factory = sqlite3.Row
+    try:
+        tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"session_model_usage","sessions"}.issubset(tables):
+            return {"synced":0,"matched_tasks":0,"available":False}
+        worktree_prefix = str(ROOT / ".worktrees") + "/%"
+        rows = src.execute("""SELECT u.session_id,u.model,u.billing_provider,u.task,u.input_tokens,u.output_tokens,
+            u.estimated_cost_usd,u.actual_cost_usd,u.cost_status,u.cost_source,u.last_seen,
+            s.profile_name,s.cwd FROM session_model_usage u
+            JOIN sessions s ON s.id=u.session_id
+            WHERE s.source='kanban' AND s.cwd LIKE ?""",(worktree_prefix,)).fetchall()
+    finally:
+        src.close()
+    synced = 0
+    matched = 0
+    with connect(DB) as dst:
+        for row in rows:
+            cwd = row["cwd"] or ""
+            hermes_task_id = Path(cwd).name
+            task = dst.execute("SELECT id FROM tasks WHERE hermes_task_id=?",(hermes_task_id,)).fetchone()
+            task_id = task["id"] if task else None
+            run = dst.execute("SELECT id FROM runs WHERE external_id=?",(hermes_task_id,)).fetchone()
+            run_id = run["id"] if run else None
+            if task_id:
+                matched += 1
+            provider = row["billing_provider"] or "unknown"
+            model = row["model"] or "unknown"
+            identity = "|".join((row["session_id"],model,provider,row["task"] or ""))
+            external_ref = "hermes:"+hashlib.sha256(identity.encode()).hexdigest()
+            cost = row["actual_cost_usd"]
+            if cost is None and row["cost_status"] in ("estimated","provider_reported","known"):
+                cost = row["estimated_cost_usd"]
+            details = {"session_id":row["session_id"],"profile":row["profile_name"],"task_type":row["task"],
+                "cost_status":row["cost_status"],"cost_source":row["cost_source"],"worktree":cwd}
+            recorded = datetime.fromtimestamp(row["last_seen"],timezone.utc).isoformat() if row["last_seen"] else now()
+            dst.execute("""INSERT INTO usage_records(id,task_id,run_id,provider,model,input_tokens,output_tokens,cost_usd,usage_source,recorded_at,details,external_ref)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(external_ref) DO UPDATE SET task_id=excluded.task_id,run_id=excluded.run_id,
+                input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens,cost_usd=excluded.cost_usd,
+                recorded_at=excluded.recorded_at,details=excluded.details""",
+                (str(uuid.uuid4()),task_id,run_id,provider,model,row["input_tokens"],row["output_tokens"],cost,
+                 "hermes_state",recorded,json.dumps(details),external_ref))
+            synced += 1
+        dst.commit()
+    return {"synced":synced,"matched_tasks":matched,"available":True}
+
+def hermes_usage_worker():
+    interval = max(30,int(os.environ.get("CC_HERMES_USAGE_SYNC_INTERVAL","60")))
+    while True:
+        try:
+            sync_hermes_usage()
+        except Exception:
+            pass
+        threading.Event().wait(interval)
+
 def init():
     with connect(DB) as c:
         c.executescript("""
@@ -59,7 +229,7 @@ def init():
         CREATE TABLE IF NOT EXISTS audit_events(id TEXT PRIMARY KEY,actor TEXT NOT NULL,action TEXT NOT NULL,entity_type TEXT NOT NULL,entity_id TEXT,details TEXT NOT NULL DEFAULT '{}',created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS role_skills(role_id TEXT NOT NULL REFERENCES roles(id),skill TEXT NOT NULL,PRIMARY KEY(role_id,skill));
         CREATE TABLE IF NOT EXISTS agent_profiles(profile_id TEXT PRIMARY KEY,role_id TEXT REFERENCES roles(id),model TEXT,enabled INTEGER NOT NULL DEFAULT 1,description TEXT NOT NULL DEFAULT '',capabilities TEXT NOT NULL DEFAULT '[]',created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS usage_records(id TEXT PRIMARY KEY,task_id TEXT REFERENCES tasks(id),run_id TEXT REFERENCES runs(id),provider TEXT NOT NULL,model TEXT NOT NULL,input_tokens BIGINT,output_tokens BIGINT,cost_usd DOUBLE PRECISION,usage_source TEXT NOT NULL DEFAULT 'reported',recorded_at TEXT NOT NULL,details TEXT NOT NULL DEFAULT '{}');
+        CREATE TABLE IF NOT EXISTS usage_records(id TEXT PRIMARY KEY,task_id TEXT REFERENCES tasks(id),run_id TEXT REFERENCES runs(id),provider TEXT NOT NULL,model TEXT NOT NULL,input_tokens BIGINT,output_tokens BIGINT,cost_usd DOUBLE PRECISION,usage_source TEXT NOT NULL DEFAULT 'reported',recorded_at TEXT NOT NULL,details TEXT NOT NULL DEFAULT '{}',external_ref TEXT);
         CREATE TABLE IF NOT EXISTS webhook_events(id TEXT PRIMARY KEY,source TEXT NOT NULL,event_id TEXT NOT NULL,payload TEXT NOT NULL,created_at TEXT NOT NULL,processed_at TEXT,UNIQUE(source,event_id));
         CREATE TABLE IF NOT EXISTS connector_configs(name TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'not_configured',last_checked TEXT,detail TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,event_type TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,next_attempt_at TEXT,created_at TEXT NOT NULL,sent_at TEXT,last_error TEXT);
@@ -77,6 +247,10 @@ def init():
         if "external_id" not in run_columns:
             c.execute("ALTER TABLE runs ADD COLUMN external_id TEXT")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_active_task ON runs(task_id) WHERE status IN ('pending','dispatching','queued','running')")
+        usage_columns = columns(c, "usage_records")
+        if "external_ref" not in usage_columns:
+            c.execute("ALTER TABLE usage_records ADD COLUMN external_ref TEXT")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_external_ref ON usage_records(external_ref)")
         session_columns = columns(c, "sessions")
         if "csrf_token" not in session_columns:
             c.execute("ALTER TABLE sessions ADD COLUMN csrf_token TEXT")
@@ -297,6 +471,23 @@ class Handler(BaseHTTPRequestHandler):
             if not self.require_auth():
                 return
         with connect(DB) as c:
+            if p == "/api/integrations/status":
+                vault = Path(os.environ.get("CC_OBSIDIAN_VAULT", "/opt/obsidian-vault"))
+                webhook = os.environ.get("CC_N8N_WEBHOOK_URL", "")
+                remote = subprocess.run(["git", "-C", str(ROOT), "remote", "get-url", "origin"], capture_output=True, text=True, timeout=3)
+                return self.send(200, {
+                    "database": {"configured": IS_POSTGRES, "engine": "postgresql" if IS_POSTGRES else "sqlite"},
+                    "hermes": {"configured": Path(HERMES_BIN).exists() or shutil.which(HERMES_BIN) is not None, "board": HERMES_BOARD, "project": HERMES_PROJECT, "profile": HERMES_PROFILE},
+                    "github": {"configured": remote.returncode == 0, "remote": remote.stdout.strip() if remote.returncode == 0 else ""},
+                    "n8n": {"configured": bool(webhook), "base_url": os.environ.get("CC_N8N_BASE_URL", ""), "webhook_configured": bool(webhook)},
+                    "obsidian": {"configured": vault.is_dir(), "vault": str(vault), "folder": os.environ.get("CC_OBSIDIAN_FOLDER", "AI-Development-Control-Center")}
+                })
+            if p == "/api/agents/profiles":
+                return self.send(200, [dict(x) for x in c.execute("SELECT * FROM agent_profiles ORDER BY profile_id")])
+            if p == "/api/usage/summary":
+                totals = c.execute("SELECT COALESCE(SUM(input_tokens),0) input_tokens,COALESCE(SUM(output_tokens),0) output_tokens,COALESCE(SUM(cost_usd),0) cost_usd,COUNT(*) records FROM usage_records").fetchone()
+                by_model = [dict(x) for x in c.execute("SELECT provider,model,COALESCE(SUM(input_tokens),0) input_tokens,COALESCE(SUM(output_tokens),0) output_tokens,COALESCE(SUM(cost_usd),0) cost_usd,COUNT(*) records FROM usage_records GROUP BY provider,model ORDER BY cost_usd DESC")]
+                return self.send(200, {"totals": dict(totals), "by_model": by_model})
             if p == "/api/projects":
                 return self.send(200, [dict(x) for x in c.execute("SELECT * FROM projects ORDER BY created_at DESC")])
             if p == "/api/roles":
@@ -408,33 +599,121 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.send(400, {"error": "invalid_json"})
         stamp = now()
+        approval_bits = p.strip("/").split("/")
+        if len(approval_bits) == 4 and approval_bits[:2] == ["api","approvals"] and approval_bits[3] == "consume":
+            approval_id = approval_bits[2]
+            task_id = b.get("task_id"); run_id = b.get("run_id") or None
+            action = b.get("action"); target_ref = b.get("target_ref")
+            if not all(isinstance(x,str) and x.strip() for x in (task_id,action,target_ref)):
+                return self.send(400,{"error":"task_action_and_exact_target_required"})
+            with connect(DB) as c:
+                cur = c.execute("UPDATE approvals SET consumed_at=?,consumed_by=? WHERE id=? AND task_id=? AND action=? AND target_ref=? AND status='approved' AND consumed_at IS NULL AND ((run_id=?) OR (run_id IS NULL AND ? IS NULL))",
+                    (stamp,session["username"],approval_id,task_id,action,target_ref,run_id,run_id))
+                if not cur.rowcount:
+                    return self.send(409,{"error":"approval_not_approved_mismatched_or_already_consumed"})
+                audit(c,session["username"],"approval.consumed","approval",approval_id,{"task_id":task_id,"run_id":run_id,"action":action,"target_ref":target_ref})
+                enqueue_outbox(c,"approval.consumed",{"approval_id":approval_id,"task_id":task_id,"action":action,"target_ref":target_ref})
+                c.commit()
+            return self.send(200,{"id":approval_id,"consumed":True,"consumed_at":stamp})
+        if p == "/api/agents/profiles/sync":
+            try:
+                raw = hermes_cli(["profile","list"], timeout=12)
+                found = []
+                for line in raw.splitlines():
+                    parts = line.strip().lstrip("◆").split()
+                    if len(parts) >= 3 and parts[0].lower() not in ("profile","────────",""):
+                        profile_id, model = parts[0], parts[1]
+                        if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", profile_id):
+                            found.append((profile_id,model))
+                if not found:
+                    return self.send(502, {"error":"hermes_profile_list_unparsed"})
+                with connect(DB) as c:
+                    for profile_id,model in found:
+                        c.execute("INSERT INTO agent_profiles(profile_id,model,enabled,description,capabilities,created_at) VALUES(?,?,1,'Synced from Hermes','[]',?) ON CONFLICT(profile_id) DO UPDATE SET model=excluded.model,enabled=1",
+                            (profile_id,model,now()))
+                    audit(c,session["username"],"agent_profiles.synced","agent_profiles",None,{"profiles":[x[0] for x in found]})
+                    c.commit()
+                return self.send(200,{"ok":True,"profiles_synced":len(found),"profiles":[{"profile_id":x[0],"model":x[1]} for x in found]})
+            except (RuntimeError,ValueError,subprocess.TimeoutExpired) as e:
+                return self.send(502,{"error":"hermes_profile_sync_failed","detail":str(e)[:500]})
+        if p == "/api/usage/sync-hermes":
+            try:
+                result = sync_hermes_usage()
+                audit_actor = session["username"]
+                with connect(DB) as c:
+                    audit(c,audit_actor,"usage.synced_from_hermes","usage",None,result)
+                    c.commit()
+                return self.send(200,result)
+            except (OSError,sqlite3.Error,ValueError) as e:
+                return self.send(502,{"error":"hermes_usage_sync_failed","detail":str(e)[:500]})
+        if p == "/api/usage":
+            provider = b.get("provider"); model = b.get("model")
+            inp = b.get("input_tokens"); out = b.get("output_tokens"); cost = b.get("cost_usd")
+            task_id = b.get("task_id") or None; run_id = b.get("run_id") or None
+            if not isinstance(provider, str) or not provider.strip() or not isinstance(model, str) or not model.strip():
+                return self.send(400, {"error": "provider_and_model_required"})
+            if inp is not None and (not isinstance(inp, int) or inp < 0): return self.send(400, {"error": "invalid_input_tokens"})
+            if out is not None and (not isinstance(out, int) or out < 0): return self.send(400, {"error": "invalid_output_tokens"})
+            if cost is not None and (not isinstance(cost, (int,float)) or cost < 0): return self.send(400, {"error": "invalid_cost"})
+            with connect(DB) as c:
+                if task_id and not c.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone(): return self.send(404, {"error": "task_not_found"})
+                if run_id:
+                    linked_run = c.execute("SELECT task_id FROM runs WHERE id=?", (run_id,)).fetchone()
+                    if not linked_run or (task_id and linked_run["task_id"] != task_id): return self.send(400, {"error": "run_task_mismatch"})
+                uid = str(uuid.uuid4())
+                c.execute("INSERT INTO usage_records(id,task_id,run_id,provider,model,input_tokens,output_tokens,cost_usd,usage_source,recorded_at,details) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (uid,task_id,run_id,provider.strip(),model.strip(),inp,out,cost,str(b.get("usage_source","reported"))[:40],stamp,json.dumps(b.get("details") or {})))
+                audit(c,session["username"],"usage.recorded","usage",uid,{"provider":provider,"model":model})
+                c.commit()
+            return self.send(201, {"id":uid,"recorded":True})
+        if p == "/api/integrations/obsidian/export":
+            task_id = b.get("task_id"); project_id = b.get("project_id")
+            if bool(task_id) == bool(project_id):
+                return self.send(400, {"error":"provide_exactly_one_task_id_or_project_id"})
+            try:
+                with connect(DB) as c:
+                    if task_id:
+                        row = c.execute("SELECT t.*,p.name project_name,r.name role_name FROM tasks t JOIN projects p ON p.id=t.project_id LEFT JOIN roles r ON r.id=t.role_id WHERE t.id=?", (task_id,)).fetchone()
+                        if not row: return self.send(404, {"error":"task_not_found"})
+                        title = row["title"]
+                        note = ("---\ntype: control-center-task\ntask_id: "+row["id"]+"\nproject: "+json.dumps(row["project_name"])+"\nstatus: "+row["status"]+"\npriority: "+row["priority"]+"\n---\n\n# "+title+"\n\n## Description\n\n"+(row["description"] or "")+"\n\n## Result\n\n"+(row["result"] or "Not completed yet.")+"\n\n## Execution\n\n- Hermes task: "+str(row["hermes_task_id"] or "Not dispatched")+"\n- Specialist: "+str(row["role_name"] or "Selected by Hermes")+"\n- Updated: "+row["updated_at"]+"\n")
+                        path = write_obsidian_note("task",row["id"],title,note)
+                        entity_id = row["id"]
+                    else:
+                        project = c.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+                        if not project: return self.send(404, {"error":"project_not_found"})
+                        rows = c.execute("SELECT t.*,r.name role_name FROM tasks t LEFT JOIN roles r ON r.id=t.role_id WHERE t.project_id=? ORDER BY t.created_at", (project_id,)).fetchall()
+                        title = project["name"]
+                        lines = ["---","type: control-center-project","project_id: "+project["id"],"status: "+project["status"],"---","","# "+title,"",project["description"] or "","","## Tasks",""]
+                        for row in rows:
+                            lines.extend(["### "+row["title"],"", "- Status: "+row["status"],"- Priority: "+row["priority"],"- Specialist: "+str(row["role_name"] or "Not assigned"),"- Hermes task: "+str(row["hermes_task_id"] or "Not dispatched"),"",row["description"] or "",""])
+                        path = write_obsidian_note("project",project["id"],title,"\n".join(lines))
+                        entity_id = project["id"]
+                    audit(c,session["username"],"obsidian.exported","project" if project_id else "task",entity_id,{"path":path})
+                    c.commit()
+                return self.send(200,{"ok":True,"path":path})
+            except (OSError,ValueError) as e:
+                return self.send(500,{"error":"obsidian_export_failed","detail":str(e)[:500]})
+        if p == "/api/integrations/n8n/flush":
+            try:
+                return self.send(200,deliver_outbox_batch(50))
+            except Exception as e:
+                return self.send(502,{"error":"n8n_delivery_failed","detail":str(e)[:500]})
+        if p == "/api/integrations/n8n/test":
+            webhook = os.environ.get("CC_N8N_WEBHOOK_URL", "")
+            if not webhook: return self.send(409, {"error":"n8n_webhook_not_configured"})
+            payload = json.dumps({"source":"control-center","event":"connection.test","created_at":stamp,"message":"Control Center can reach the configured n8n webhook."}).encode()
+            try:
+                request = urllib.request.Request(webhook,data=payload,headers={"Content-Type":"application/json"},method="POST")
+                with urllib.request.urlopen(request,timeout=8) as response:
+                    return self.send(200,{"ok":200 <= response.status < 300,"status":response.status})
+            except (urllib.error.URLError,TimeoutError) as e:
+                return self.send(502,{"error":"n8n_webhook_failed","detail":str(e)[:500]})
         if p == "/api/integrations/hermes/sync":
             try:
-                raw = hermes_cli(["kanban", "--board", HERMES_BOARD, "list", "--json"])
-                cards = parse_json_output(raw)
-                changed = 0
-                with connect(DB) as c:
-                    for card in cards if isinstance(cards, list) else []:
-                        external_id = card.get("id")
-                        local = hermes_status_to_local(card.get("status"))
-                        if not external_id or not local:
-                            continue
-                        row = c.execute("SELECT id,status FROM tasks WHERE hermes_task_id=?", (external_id,)).fetchone()
-                        if not row:
-                            continue
-                        stamp_sync = now()
-                        if row["status"] != local:
-                            c.execute("UPDATE tasks SET status=?,updated_at=? WHERE id=?", (local, stamp_sync, row["id"]))
-                            c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()), row["id"],
-                                "task."+local, "Hermes status synchronized: "+str(card.get("status")), stamp_sync))
-                            audit(c, "hermes", "task.status_synced", "task", row["id"], {"hermes_task_id": external_id, "status": card.get("status")})
-                            changed += 1
-                        terminal = card.get("status") in ("done", "blocked", "archived")
-                        c.execute("UPDATE runs SET status=?,finished_at=CASE WHEN ? THEN COALESCE(finished_at,?) ELSE finished_at END WHERE task_id=? AND external_id=?",
-                            (card.get("status"), bool(terminal), stamp_sync, row["id"], external_id))
-                return self.send(200, {"ok": True, "cards_seen": len(cards) if isinstance(cards,list) else 0, "tasks_updated": changed})
-            except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
-                return self.send(502, {"error": "hermes_sync_failed", "detail": str(e)[:1000]})
+                return self.send(200,sync_hermes_board())
+            except (RuntimeError,ValueError,subprocess.TimeoutExpired) as e:
+                return self.send(502,{"error":"hermes_sync_failed","detail":str(e)[:1000]})
         try:
             dispatch_bits = p.strip("/").split("/")
             if len(dispatch_bits) == 4 and dispatch_bits[:2] == ["api", "tasks"] and dispatch_bits[3] == "dispatch":
@@ -459,6 +738,9 @@ class Handler(BaseHTTPRequestHandler):
                         c.execute("UPDATE runs SET status='failed',error=?,finished_at=? WHERE id=?",
                             ("Recovered stale pending dispatch; retry uses the same Hermes idempotency key.",stamp,active["id"]))
                         audit(c, session["username"], "task.dispatch_recovered", "task", task_id, {"stale_run_id": active["id"]})
+                    mapped = c.execute("SELECT profile_id,model FROM agent_profiles WHERE role_id=? AND enabled=1 ORDER BY profile_id LIMIT 1", (task["role_id"],)).fetchone() if task["role_id"] else None
+                    dispatch_profile = mapped["profile_id"] if mapped else HERMES_PROFILE
+                    dispatch_model = mapped["model"] if mapped else None
                     run_id = str(uuid.uuid4())
                     c.execute("INSERT INTO runs(id,task_id,orchestrator,status,role_id,created_at) VALUES(?,?,?,?,?,?)",
                         (run_id, task_id, "hermes-kanban", "pending", task["role_id"], stamp))
@@ -468,10 +750,13 @@ class Handler(BaseHTTPRequestHandler):
                     "Priority: "+task["priority"]+"\n\nTask description:\n"+(task["description"] or "")+
                     "\n\nExecution policy: work only in the assigned isolated worktree. Do not merge, publish, deploy, spend money, delete data, or change production. Request human approval for any such action.\n")
                 try:
-                    raw = hermes_cli(["kanban","--board",HERMES_BOARD,"create",task["title"],"--body",body_text,
-                        "--assignee",HERMES_PROFILE,"--workspace","worktree","--project",HERMES_PROJECT,
-                        "--priority",str(priority),"--idempotency-key","control-center-"+task_id,
-                        "--max-runtime","30m","--json"])
+                    command = ["kanban","--board",HERMES_BOARD,"create",task["title"],"--body",body_text,
+                        "--assignee",dispatch_profile,"--workspace","worktree","--project",HERMES_PROJECT]
+                    if dispatch_model:
+                        command += ["--model",dispatch_model]
+                    command += ["--priority",str(priority),"--idempotency-key","control-center-"+task_id,
+                        "--max-runtime","30m","--json"]
+                    raw = hermes_cli(command)
                     card = parse_json_output(raw)
                     external_id = card.get("id")
                     if not external_id:
@@ -482,6 +767,7 @@ class Handler(BaseHTTPRequestHandler):
                             (card.get("status","queued"),external_id,json.dumps(card),run_id))
                         c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()),task_id,"task.dispatched","Dispatched to Hermes Kanban: "+external_id,now()))
                         audit(c,session["username"],"task.dispatched","task",task_id,{"hermes_task_id":external_id,"run_id":run_id})
+                        enqueue_outbox(c,"task.dispatched",{"task_id":task_id,"run_id":run_id,"hermes_task_id":external_id})
                         c.commit()
                     return self.send(202, {"id":task_id,"run_id":run_id,"status":card.get("status","queued"),"hermes_task_id":external_id})
                 except (RuntimeError,ValueError,subprocess.TimeoutExpired) as e:
@@ -503,6 +789,7 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("INSERT INTO projects VALUES(?,?,?,?,?)", (pid, name, b.get("description", ""), "active", stamp))
                     c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()), None, "project.created", "Project created: " + name, stamp))
                     audit(c, session["username"], "project.created", "project", pid, {"name": name})
+                    enqueue_outbox(c,"project.created",{"project_id":pid,"name":name})
                     c.commit()
                     return self.send(201, {"id": pid, "name": name, "status": "active"})
                 if p == "/api/tasks":
@@ -526,6 +813,7 @@ class Handler(BaseHTTPRequestHandler):
                         (tid, project, title, description, "queued", priority_value, role, "", stamp, stamp))
                     c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()), tid, "task.queued", "Task queued for orchestrator dispatch", stamp))
                     audit(c, session["username"], "task.created", "task", tid, {"project_id": project, "role_id": role})
+                    enqueue_outbox(c,"task.created",{"task_id":tid,"project_id":project,"title":title,"priority":priority_value})
                     c.commit()
                     return self.send(201, {"id": tid, "status": "queued", "message": "Task stored locally. Use the dispatch action to send it to Hermes."})
                 if p == "/api/approvals":
@@ -547,6 +835,7 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("INSERT INTO approvals(id,task_id,run_id,action,target_ref,description,status,requested_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
                         (aid, task_id, run_id, action, target_ref.strip(), description.strip(), "pending", session["username"], stamp))
                     audit(c, session["username"], "approval.requested", "approval", aid, {"action": action, "task_id": task_id, "run_id": run_id, "target_ref": target_ref.strip()})
+                    enqueue_outbox(c,"approval.requested",{"approval_id":aid,"task_id":task_id,"action":action,"target_ref":target_ref.strip()})
                     c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()), task_id, "approval.requested", "Approval requested: " + action, stamp))
                     c.commit()
                     return self.send(201, {"id": aid, "status": "pending"})
@@ -575,9 +864,28 @@ class Handler(BaseHTTPRequestHandler):
                 if not cur.rowcount:
                     return self.send(409, {"error": "approval_not_pending_or_not_found"})
                 audit(c, session["username"], "approval." + decision, "approval", aid, {"decision_note": str(b.get("decision_note", ""))})
+                enqueue_outbox(c,"approval."+decision,{"approval_id":aid,"decision_note":str(b.get("decision_note",""))})
                 c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()), None, "approval." + decision, "Approval " + decision + ": " + aid, now()))
                 c.commit()
             return self.send(200, {"id": aid, "status": decision})
+        if len(bits) == 4 and bits[0:3] == ["api", "agents", "profiles"]:
+            profile_id = bits[3]
+            role_id = b.get("role_id") or None
+            enabled = b.get("enabled", True)
+            if role_id is not None and not isinstance(role_id, str):
+                return self.send(400, {"error": "invalid_role_id"})
+            if not isinstance(enabled, bool):
+                return self.send(400, {"error": "enabled_must_be_boolean"})
+            with connect(DB) as c:
+                if role_id and not c.execute("SELECT 1 FROM roles WHERE id=?", (role_id,)).fetchone():
+                    return self.send(404, {"error": "role_not_found"})
+                cur = c.execute("UPDATE agent_profiles SET role_id=?,enabled=? WHERE profile_id=?",
+                    (role_id, 1 if enabled else 0, profile_id))
+                if not cur.rowcount:
+                    return self.send(404, {"error": "profile_not_found"})
+                audit(c, session["username"], "agent_profile.updated", "agent_profile", profile_id, {"role_id": role_id, "enabled": enabled})
+                c.commit()
+            return self.send(200, {"profile_id": profile_id, "role_id": role_id, "enabled": enabled})
         if len(bits) != 3 or bits[0:2] != ["api", "tasks"]:
             return self.send(404, {"error": "not_found"})
         tid = bits[2]
@@ -611,6 +919,7 @@ class Handler(BaseHTTPRequestHandler):
             c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()), tid, "task." + status,
                 b.get("message", "Task status changed to " + status), now()))
             audit(c, session["username"], "task.status_changed", "task", tid, {"status": status})
+            enqueue_outbox(c,"task.status_changed",{"task_id":tid,"status":status})
             c.commit()
         self.send(200, {"id": tid, "status": status})
 
@@ -621,4 +930,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     init()
     print("Control Center API listening on", PORT, "allowed origins:", ",".join(sorted(WEB_ORIGINS)), flush=True)
+    threading.Thread(target=outbox_worker,daemon=True,name="n8n-outbox").start()
+    threading.Thread(target=hermes_sync_worker,daemon=True,name="hermes-sync").start()
+    threading.Thread(target=hermes_usage_worker,daemon=True,name="hermes-usage-sync").start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

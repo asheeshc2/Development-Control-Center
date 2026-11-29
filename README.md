@@ -16,7 +16,7 @@ A single place to coordinate multiple software projects and dynamically assemble
 - **Docker:** reproducible services and isolated execution environments.
 
 ## Repository status
-Fresh scaffold created 2026-11-29. Previous Design Agent project moved intact to `/home/itman/backups/agent-army-backup-20261129-1155`; its 28,108-file SHA-256 manifest verified with zero failures.
+Initial scaffold and development deployment created 2026-11-29. Previous Design Agent project was backed up intact at /home/itman/backups/agent-army-backup-20261129-1155; its 28,108-file SHA-256 manifest verified with zero failures. The repository is connected to the GitHub remote and the main branch is pushed.
 
 ## First milestone
 One end-to-end vertical slice: create a project/task, Hermes delegates it, agent lifecycle events update the dashboard, one human approval is recorded, GitHub result is linked, and a project report is written to the approved Obsidian vault.
@@ -30,9 +30,9 @@ One end-to-end vertical slice: create a project/task, Hermes delegates it, agent
 - `infra/` — Docker/deployment configuration
 - `docs/` — architecture, security, decisions and roadmap
 
-See `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before implementation.
+See docs/ARCHITECTURE.md, docs/ROADMAP.md, docs/IMPLEMENTATION_STATUS.md, and docs/POSTGRESQL.md.
 ## Tests
-Run API flow tests with python3 -m unittest discover -s tests -v.
+Run API flow tests with env -u CC_DATABASE_URL python3 -m unittest discover -s tests -v. Run PostgreSQL smoke tests with CC_DATABASE_URL set and PYTHONPATH=apps/control-center-api python scripts/postgres_smoke.py.
 
 ## Hermes workspace
 A dedicated Hermes Kanban board (ai-engineering-control-center) and project (ai-development-control-center) are registered for this repository. The existing VRAANS IT Helpdesk board remains untouched and active. The Control Center can dispatch tasks to Hermes Kanban in isolated worktrees and manually synchronize status. Automatic callbacks and role-to-profile mapping remain pending.

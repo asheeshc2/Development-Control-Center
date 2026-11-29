@@ -1,38 +1,41 @@
 # Implementation Status
 
-## Implemented in this slice
-- Standard-library HTTP API with project, task, role, event, run, approval, audit and overview endpoints.
-- Local SQLite development persistence for projects, tasks, roles, runs, approvals, events, audit events and sessions; seeded reusable specialist roles.
-- Responsive dashboard with project/task creation, role catalogue, task board, approval queue, execution-run view, activity feed and audit trail.
-- Single-admin first-run setup and login; no default username or password is created.
-- Salted PBKDF2-HMAC-SHA256 password hashing (310,000 iterations).
-- First-admin bootstrap uses a one-time operator token stored with mode 0600 and removed after successful setup; account creation is serialized atomically.
-- Server-side random sessions in SQLite; HttpOnly, SameSite=Strict cookies with an 8-hour expiry.
-- Authentication required for all /api data endpoints; write requests require a CSRF token.
-- Exact dashboard-origin allowlist, credentialed CORS, login throttling and security response headers.
-- Login, logout and one-time admin setup screens in the dashboard.
-- Task-bound approvals require an action and exact target reference; optional run association is validated, duplicate decisions are rejected, and cancelling the decision-note prompt submits nothing.
-- Audit records for project/task creation, task status changes and approval decisions.
-- Task state transitions are validated; running/review/completed require an acknowledged Hermes task, interrupted pending dispatches can be recovered safely, and existing result text is preserved when an update omits a new result.
-- Request JSON must be an object; project/task/approval fields have type and length validation.
-- Hermes Kanban board ai-engineering-control-center and project ai-development-control-center registered without switching away from the existing VRAANS IT Helpdesk board.
-- Runtime task/event/approval contract v1 and automated API tests covering authentication, project/task creation, mocked Hermes dispatch/status sync, approval decisions and audit persistence.
+## Implemented
 
-## Security and deployment notes
-- A fresh installation creates data/setup-token with owner-only permissions. Enter that token in the first-run setup screen; it is removed after successful admin creation. Existing admin accounts are unchanged.
-- The API currently allows the dashboard origin http://192.168.10.80:8080. Configure CC_WEB_ORIGINS for any future approved hostname.
-- The current development servers use HTTP. Keep access on a trusted private LAN/VPN only; do not port-forward or expose ports 8080/8788 to the public internet. For access over untrusted networks, put the dashboard behind HTTPS and set CC_COOKIE_SECURE=1.
-- Login throttling is in-memory (five failed attempts per source IP per 15 minutes); a process restart resets this temporary counter.
-- SQLite remains local development storage; PostgreSQL production deployment, durable audit export, automated CI and backups/restore tests are not yet implemented.
-- Approval decisions are scoped records, but sensitive-action enforcement and single-use consumption are not yet wired into Hermes execution.
+- Control Center API and responsive dashboard for projects, tasks, roles, events, runs, approvals, audit and overview.
+- PostgreSQL 16 is the active runtime database. Existing SQLite administrator, roles and session data were migrated; the original SQLite database remains as a fallback.
+- SQLite remains supported for isolated tests and local development. PostgreSQL adapter and idempotent SQLite-to-PostgreSQL migration script are included.
+- Single-admin setup/login, salted PBKDF2-HMAC-SHA256 hashing, one-time setup token, sessions, CSRF, origin allowlist, rate limiting and security headers.
+- Dedicated Hermes Kanban board and project. Control Center dispatches work into isolated Hermes worktrees, uses idempotency keys, recovers stale pending dispatches and synchronizes task/run state automatically every 20 seconds, with a manual sync control.
+- Hermes profile discovery and role-to-profile mapping. Existing profiles default and general_talk were discovered and registered; no new child agents were created.
+- Approval requests are scoped to task, run, action and exact target. Approval consumption is atomic and single-use through the consume endpoint. Actual merge/deploy/publish executors are not connected yet.
+- PostgreSQL outbox for project/task/dispatch/approval events. A background worker delivers events to the active n8n webhook with retries and backoff.
+- Dedicated n8n workflow imported, published and activated: AI Development Control Center — Events. Production webhook smoke test returned HTTP 200; two successful executions were recorded.
+- Obsidian writer exports project/task notes to a dedicated vault folder. Architecture, roadmap, implementation status, PostgreSQL and review notes have been copied into that folder. Existing IT Service Helpdesk notes were not modified.
+- GitHub remote origin is configured to https://github.com/asheeshc2/Development-Control-Center.git; current code is pushed to main.
+- GitHub Actions CI workflow runs SQLite regression tests, PostgreSQL smoke tests, Python/JavaScript syntax checks and whitespace validation.
+- Model usage dashboard imports per-model token/cost metadata read-only from Hermes state.db for this repository's Kanban worktrees and accepts additional provider-reported usage records. The import is idempotent and refreshes every 60 seconds.
+- Automated API tests cover authentication, project/task creation, Hermes dispatch/sync, profile sync/mapping, Obsidian export, usage reporting, approvals and single-use approval consumption.
 
-## Not yet implemented / not claimed complete
-- PostgreSQL production persistence and migrations.
-- Automatic Hermes event callbacks, cancellation and child-profile mapping. Manual Hermes Kanban dispatch from the Control Center API and manual status synchronization are implemented.
-- n8n signed webhooks and workflow import.
-- GitHub OAuth/App integration and Obsidian vault writer.
-- Model routing, token/cost accounting, approval enforcement at the Hermes action boundary and audit export.
-- Broader automated test suite and CI. Current smoke test: python3 -m unittest discover -s tests -v.
+## Deployment and remaining release gates
+
+- Current API uses PostgreSQL and is running on port 8788; dashboard is served on port 8080.
+- PostgreSQL container uses a dedicated data volume and loopback-only host port 55432.
+- n8n workflow is active; outbox delivery is at-least-once. Downstream notification nodes (email/chat) need destination accounts and credentials.
+- Obsidian export path is /opt/obsidian-vault/AI-Development-Control-Center.
+- HTTP is still used between dashboard and API. Do not port-forward the services. HTTPS/reverse-proxy deployment and secure-cookie mode remain to be completed before untrusted-network access.
+- Versioned database migrations, scheduled encrypted backups and a restore drill remain to be implemented. A manual backup script now creates and verifies custom-format dumps with SHA-256 checksums and 14-day retention.
+- Hermes automatic callbacks, cancellation propagation and live event streaming remain outstanding; status synchronization uses automatic 20-second polling plus a manual dashboard action.
+- GitHub remote and CI are configured, but PR creation/review/status integration and branch protection are not yet connected.
+- Hermes model usage is imported automatically for Kanban sessions in this repository's worktrees; provider-specific cost values may be unavailable or marked included.
+- Approval consumption is available, but no merge/publish/deploy executor is currently wired to require it.
+- n8n currently acknowledges events; choose notification destinations and credentials before adding email/chat delivery nodes.
+
+## Hermes integration status
+- POST /api/tasks/{id}/dispatch creates an idempotent Hermes Kanban task, selects a mapped existing profile when configured, and requests an isolated worktree.
+- POST /api/integrations/hermes/sync polls the dedicated Hermes board; a background worker also polls every 20 seconds and updates local task/run states.
+- POST /api/agents/profiles/sync refreshes the existing Hermes profile catalogue; PATCH /api/agents/profiles/{id} maps a profile to a specialist role.
+- Automatic polling is enabled; Hermes event callbacks, cancellation propagation and live event streaming are not yet enabled.
 
 ## Local development run
 Start API: `python3 apps/control-center-api/server.py`
@@ -41,7 +44,7 @@ Open `http://192.168.10.80:8080`. API listens on port 8788.
 
 ## Hermes integration status
 - POST /api/tasks/{id}/dispatch creates an idempotent Hermes Kanban task, assigns the configured default profile, and requests an isolated worktree.
-- POST /api/integrations/hermes/sync polls the dedicated Hermes board and updates local task/run states. The dashboard exposes Send to Hermes and Sync Hermes controls.
+- POST /api/integrations/hermes/sync polls the dedicated Hermes board; a background worker also polls every 20 seconds and updates local task/run states. The dashboard exposes Send to Hermes and Sync Hermes controls.
 - Dispatch uses a fixed argument list (no shell), bounded timeout and per-task idempotency key. A stale pending dispatch is recovered after 120 seconds and retried with the same idempotency key.
 - Sync is manual; webhook callbacks and automatic polling are not yet enabled.
 

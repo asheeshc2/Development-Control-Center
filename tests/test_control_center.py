@@ -1,4 +1,4 @@
-import importlib.util, json, tempfile, threading, unittest, urllib.request, urllib.error, sys
+import importlib.util, json, tempfile, threading, unittest, urllib.request, urllib.error, sys, os
 from unittest.mock import patch
 import subprocess
 from http.server import ThreadingHTTPServer
@@ -42,6 +42,15 @@ class Flow(unittest.TestCase):
   self.csrf=saved_csrf
   self.assertEqual(self.call("/api/auth/setup","POST",{"username":"secondadmin","password":"Another-long-password-2026"},False)[0],409)
   status,p=self.call("/api/projects","POST",{"name":"Test Engineering Project"}); self.assertEqual(status,201)
+  with api.connect() as c: self.assertGreaterEqual(c.execute("SELECT count(*) FROM outbox WHERE event_type='project.created'").fetchone()[0],1)
+  with tempfile.TemporaryDirectory() as vault:
+   os.environ["CC_OBSIDIAN_VAULT"]=vault; os.environ["CC_OBSIDIAN_FOLDER"]="Control-Center"
+   status,exported=self.call("/api/integrations/obsidian/export","POST",{"project_id":p["id"]}); self.assertEqual(status,200,exported)
+   self.assertTrue(Path(exported["path"]).exists()); self.assertIn("Test Engineering Project",Path(exported["path"]).read_text())
+   os.environ.pop("CC_OBSIDIAN_VAULT",None); os.environ.pop("CC_OBSIDIAN_FOLDER",None)
+  with patch.object(api,"hermes_cli",return_value="Profile Model Gateway Alias Distribution\n────── ───── ─────── ───── ───────────\n◆default gpt-6.2-astra running — —\ngeneral_talk devstral-small-2:latest running — —"):
+   status,profile_sync=self.call("/api/agents/profiles/sync","POST",{}); self.assertEqual(status,200,profile_sync); self.assertEqual(profile_sync["profiles_synced"],2)
+  status,mapping=self.call("/api/agents/profiles/default","PATCH",{"role_id":"backend-dev","enabled":True}); self.assertEqual(status,200)
   status,unassigned=self.call("/api/tasks","POST",{"project_id":p["id"],"title":"Not yet dispatched"}); self.assertEqual(status,201)
   self.assertEqual(self.call("/api/tasks/"+unassigned["id"],"PATCH",{"status":"running"})[0],409)
   status,t=self.call("/api/tasks","POST",{"project_id":p["id"],"title":"Test task","priority":"high"}); self.assertEqual(status,201,t)
@@ -58,6 +67,24 @@ class Flow(unittest.TestCase):
   with patch.object(api.subprocess,"run",return_value=subprocess.CompletedProcess([],0,json.dumps(created),"")):
    status,dispatch=self.call("/api/tasks/"+t["id"]+"/dispatch","POST",{})
   self.assertEqual(status,202); self.assertEqual(dispatch["hermes_task_id"],"t_hermes_test")
+  status,usage=self.call("/api/usage","POST",{"task_id":t["id"],"run_id":dispatch["run_id"],"provider":"openai-codex","model":"gpt-6.2-astra","input_tokens":1200,"output_tokens":340,"cost_usd":0.0042}); self.assertEqual(status,201)
+  status,usage_summary=self.call("/api/usage/summary"); self.assertEqual(status,200); self.assertEqual(usage_summary["totals"]["input_tokens"],1200)
+  with tempfile.TemporaryDirectory() as hermes_db:
+   state_path=Path(hermes_db)/"state.db"; h=__import__("sqlite3").connect(state_path)
+   h.execute("CREATE TABLE sessions(id TEXT,source TEXT,profile_name TEXT,cwd TEXT)")
+   h.execute("CREATE TABLE session_model_usage(session_id TEXT,model TEXT,billing_provider TEXT,task TEXT,input_tokens INTEGER,output_tokens INTEGER,estimated_cost_usd REAL,actual_cost_usd REAL,cost_status TEXT,cost_source TEXT,last_seen REAL)")
+   h.execute("INSERT INTO sessions VALUES(?,?,?,?)",("sess-test","kanban","default",str(api.ROOT/".worktrees"/"t_test")))
+   h.execute("INSERT INTO session_model_usage VALUES(?,?,?,?,?,?,?,?,?,?,?)",("sess-test","gpt-6.2-astra","openai-codex","",500,100,0.01,0.01,"reported","provider",1760000000.0));h.commit();h.close()
+   os.environ["CC_HERMES_STATE_DB"]=str(state_path)
+   imported=api.sync_hermes_usage();self.assertEqual(imported["synced"],1)
+   self.assertEqual(api.sync_hermes_usage()["synced"],1)
+   with api.connect() as c: self.assertEqual(c.execute("SELECT count(*) FROM usage_records WHERE usage_source='hermes_state'").fetchone()[0],1)
+   os.environ.pop("CC_HERMES_STATE_DB",None)
+  with tempfile.TemporaryDirectory() as vault:
+   os.environ["CC_OBSIDIAN_VAULT"]=vault; os.environ["CC_OBSIDIAN_FOLDER"]="Control-Center"
+   status,task_export=self.call("/api/integrations/obsidian/export","POST",{"task_id":t["id"]}); self.assertEqual(status,200,task_export)
+   self.assertTrue(Path(task_export["path"]).exists()); self.assertIn("Test task",Path(task_export["path"]).read_text())
+   os.environ.pop("CC_OBSIDIAN_VAULT",None); os.environ.pop("CC_OBSIDIAN_FOLDER",None)
   with patch.object(api.subprocess,"run") as duplicate_call:
    status,already=self.call("/api/tasks/"+t["id"]+"/dispatch","POST",{})
    duplicate_call.assert_not_called()
@@ -82,6 +109,9 @@ class Flow(unittest.TestCase):
   status,a=self.call("/api/approvals","POST",{"task_id":t["id"],"run_id":dispatch["run_id"],"action":"deploy","target_ref":"staging.example.test","description":"Test gate"}); self.assertEqual(status,201)
   status,items=self.call("/api/approvals"); self.assertEqual(status,200); self.assertEqual(items[0]["status"],"pending")
   status,d=self.call("/api/approvals/"+a["id"],"PATCH",{"status":"approved","decision_note":"Test only"}); self.assertEqual(status,200); self.assertEqual(d["status"],"approved")
+  consume_body={"task_id":t["id"],"run_id":dispatch["run_id"],"action":"deploy","target_ref":"staging.example.test"}
+  status,consumed=self.call("/api/approvals/"+a["id"]+"/consume","POST",consume_body); self.assertEqual(status,200,consumed); self.assertTrue(consumed["consumed"])
+  self.assertEqual(self.call("/api/approvals/"+a["id"]+"/consume","POST",consume_body)[0],409)
   status,audit=self.call("/api/audit"); self.assertEqual(status,200); self.assertGreaterEqual(len(audit),4)
   status,o=self.call("/api/overview"); self.assertEqual(status,200); self.assertEqual(o["pending_approvals"],0)
   self.assertEqual(self.call("/api/approvals/"+a["id"],"PATCH",{"status":"approved"})[0],409)
