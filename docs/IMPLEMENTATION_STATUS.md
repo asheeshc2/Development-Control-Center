@@ -26,7 +26,7 @@
 - HTTP is still used between dashboard and API. Do not port-forward the services. HTTPS/reverse-proxy deployment and secure-cookie mode remain to be completed before untrusted-network access.
 - Versioned database migrations, encrypted backups and a restore drill remain to be implemented. Daily 02:30 Asia/Kolkata PostgreSQL backups are scheduled; the script verifies custom-format dumps with SHA-256 checksums and 14-day retention.
 - Hermes automatic callbacks, cancellation propagation and live event streaming remain outstanding; status synchronization uses automatic 20-second polling plus a manual dashboard action.
-- GitHub remote and CI are configured, but PR creation/review/status integration and branch protection are not yet connected.
+- GitHub remote and CI are configured. Dashboard PR creation and squash-merge endpoints use the authenticated gh CLI and require an approved task/action/exact-target record, consumed once. Main requires a PR and the test CI check; force pushes/deletions are disabled. Automated review feedback ingestion is not yet connected.
 - Hermes model usage is imported automatically for Kanban sessions in this repository's worktrees; provider-specific cost values may be unavailable or marked included.
 - Approval consumption is available, but no merge/publish/deploy executor is currently wired to require it.
 - n8n currently acknowledges events; choose notification destinations and credentials before adding email/chat delivery nodes.

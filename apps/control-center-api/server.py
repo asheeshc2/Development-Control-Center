@@ -52,6 +52,25 @@ def safe_slug(value):
     value = re.sub(r"[^A-Za-z0-9._-]+", "-", str(value)).strip("-._")
     return (value[:72] or "item")
 
+def github_repo_slug():
+    proc = subprocess.run(["git","-C",str(ROOT),"remote","get-url","origin"],capture_output=True,text=True,timeout=5)
+    if proc.returncode:
+        raise RuntimeError("GitHub origin remote is not configured")
+    match = re.search(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$",proc.stdout.strip())
+    if not match:
+        raise RuntimeError("Origin is not a supported GitHub repository URL")
+    return match.group(1)
+
+def approval_matches(conn, approval_id, task_id, run_id, action, target_ref):
+    row = conn.execute("SELECT status,task_id,run_id,action,target_ref,consumed_at FROM approvals WHERE id=?",(approval_id,)).fetchone()
+    return bool(row and row["status"]=="approved" and row["consumed_at"] is None and
+        row["task_id"]==task_id and row["run_id"]==run_id and row["action"]==action and row["target_ref"]==target_ref)
+
+def consume_approval_row(conn, approval_id, task_id, run_id, action, target_ref, actor, stamp):
+    cur = conn.execute("UPDATE approvals SET consumed_at=?,consumed_by=? WHERE id=? AND task_id=? AND action=? AND target_ref=? AND status='approved' AND consumed_at IS NULL AND ((run_id=?) OR (run_id IS NULL AND ? IS NULL))",
+        (stamp,actor,approval_id,task_id,action,target_ref,run_id,run_id))
+    return cur.rowcount
+
 def obsidian_note_path(kind, identifier, title):
     vault = Path(os.environ.get("CC_OBSIDIAN_VAULT", "/opt/obsidian-vault")).expanduser().resolve()
     folder = safe_slug(os.environ.get("CC_OBSIDIAN_FOLDER", "AI-Development-Control-Center"))
@@ -599,6 +618,85 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.send(400, {"error": "invalid_json"})
         stamp = now()
+        if p == "/api/integrations/github/pr":
+            task_id=b.get("task_id"); run_id=b.get("run_id") or None; approval_id=b.get("approval_id")
+            head=b.get("head"); base=b.get("base","main"); title=b.get("title"); body_text=b.get("body","")
+            if not all(isinstance(x,str) and x.strip() for x in (task_id,approval_id,head,base,title)) or not isinstance(body_text,str):
+                return self.send(400,{"error":"task_approval_head_base_title_required"})
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}",head) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}",base):
+                return self.send(400,{"error":"invalid_branch_name"})
+            if len(title)>240 or len(body_text)>20000:
+                return self.send(400,{"error":"pull_request_text_too_long"})
+            try:
+                repo=github_repo_slug()
+                target=f"{repo}:{head}->{base}"
+                with LOCK:
+                    with connect(DB) as c:
+                        if not c.execute("SELECT 1 FROM tasks WHERE id=?",(task_id,)).fetchone():
+                            return self.send(404,{"error":"task_not_found"})
+                        if run_id and not c.execute("SELECT 1 FROM runs WHERE id=? AND task_id=?",(run_id,task_id)).fetchone():
+                            return self.send(400,{"error":"run_task_mismatch"})
+                        if not approval_matches(c,approval_id,task_id,run_id,"publish",target):
+                            return self.send(409,{"error":"matching_approved_publish_record_required","expected_target":target})
+                    gh=shutil.which("gh") or "/usr/bin/gh"
+                    proc=subprocess.run([gh,"pr","create","--repo",repo,"--head",head,"--base",base,"--title",title,"--body",body_text],
+                        cwd=str(ROOT),capture_output=True,text=True,timeout=60,check=False)
+                    if proc.returncode:
+                        return self.send(502,{"error":"github_pr_create_failed","detail":(proc.stderr or proc.stdout)[-1500:]})
+                    url_match=re.search(r"https://github\.com/[^\s]+/pull/\d+",proc.stdout)
+                    pr_url=url_match.group(0) if url_match else proc.stdout.strip().splitlines()[-1]
+                    stamp_pr=now()
+                    with connect(DB) as c:
+                        if not consume_approval_row(c,approval_id,task_id,run_id,"publish",target,session["username"],stamp_pr):
+                            return self.send(409,{"error":"publish_approval_consumption_failed","pr_url":pr_url})
+                        note="GitHub PR: "+pr_url
+                        c.execute("UPDATE tasks SET result=CASE WHEN COALESCE(result,'')='' THEN ? ELSE result || ? END,updated_at=? WHERE id=?",
+                            (note,"\n\n"+note,stamp_pr,task_id))
+                        audit(c,session["username"],"github.pull_request_created","task",task_id,{"repo":repo,"head":head,"base":base,"url":pr_url,"approval_id":approval_id})
+                        enqueue_outbox(c,"github.pull_request_created",{"task_id":task_id,"repo":repo,"head":head,"base":base,"url":pr_url})
+                        c.commit()
+                return self.send(201,{"ok":True,"url":pr_url,"repo":repo,"head":head,"base":base,"approval_consumed":True})
+            except (RuntimeError,subprocess.TimeoutExpired) as e:
+                return self.send(502,{"error":"github_integration_failed","detail":str(e)[:1000]})
+        if p == "/api/integrations/github/merge":
+            task_id=b.get("task_id"); run_id=b.get("run_id") or None; approval_id=b.get("approval_id")
+            number=b.get("pr_number")
+            if not isinstance(task_id,str) or not isinstance(approval_id,str) or not isinstance(number,int) or number<1:
+                return self.send(400,{"error":"task_approval_and_positive_pr_number_required"})
+            try:
+                repo=github_repo_slug(); target=f"{repo}#{number}"
+                with LOCK:
+                    with connect(DB) as c:
+                        if not c.execute("SELECT 1 FROM tasks WHERE id=?",(task_id,)).fetchone():
+                            return self.send(404,{"error":"task_not_found"})
+                        if run_id and not c.execute("SELECT 1 FROM runs WHERE id=? AND task_id=?",(run_id,task_id)).fetchone():
+                            return self.send(400,{"error":"run_task_mismatch"})
+                        if not approval_matches(c,approval_id,task_id,run_id,"merge",target):
+                            return self.send(409,{"error":"matching_approved_merge_record_required","expected_target":target})
+                    gh=shutil.which("gh") or "/usr/bin/gh"
+                    view=subprocess.run([gh,"pr","view",str(number),"--repo",repo,"--json","state,url"],cwd=str(ROOT),capture_output=True,text=True,timeout=30,check=False)
+                    if view.returncode:
+                        return self.send(502,{"error":"github_pr_lookup_failed","detail":(view.stderr or view.stdout)[-1000:]})
+                    pr_data=json.loads(view.stdout)
+                    if pr_data.get("state")!="OPEN":
+                        return self.send(409,{"error":"pull_request_not_open","state":pr_data.get("state")})
+                    merge=subprocess.run([gh,"pr","merge",str(number),"--repo",repo,"--squash","--delete-branch"],
+                        cwd=str(ROOT),capture_output=True,text=True,timeout=60,check=False)
+                    if merge.returncode:
+                        return self.send(502,{"error":"github_pr_merge_failed","detail":(merge.stderr or merge.stdout)[-1500:]})
+                    stamp_merge=now()
+                    with connect(DB) as c:
+                        if not consume_approval_row(c,approval_id,task_id,run_id,"merge",target,session["username"],stamp_merge):
+                            return self.send(409,{"error":"merge_approval_consumption_failed","pr_url":pr_data.get("url")})
+                        note="Merged GitHub PR: "+str(pr_data.get("url",""))
+                        c.execute("UPDATE tasks SET result=CASE WHEN COALESCE(result,'')='' THEN ? ELSE result || ? END,updated_at=? WHERE id=?",
+                            (note,"\n\n"+note,stamp_merge,task_id))
+                        audit(c,session["username"],"github.pull_request_merged","task",task_id,{"repo":repo,"pr_number":number,"url":pr_data.get("url"),"approval_id":approval_id})
+                        enqueue_outbox(c,"github.pull_request_merged",{"task_id":task_id,"repo":repo,"pr_number":number,"url":pr_data.get("url")})
+                        c.commit()
+                return self.send(200,{"ok":True,"merged":True,"url":pr_data.get("url"),"approval_consumed":True})
+            except (RuntimeError,ValueError,subprocess.TimeoutExpired) as e:
+                return self.send(502,{"error":"github_merge_integration_failed","detail":str(e)[:1000]})
         approval_bits = p.strip("/").split("/")
         if len(approval_bits) == 4 and approval_bits[:2] == ["api","approvals"] and approval_bits[3] == "consume":
             approval_id = approval_bits[2]
@@ -607,9 +705,8 @@ class Handler(BaseHTTPRequestHandler):
             if not all(isinstance(x,str) and x.strip() for x in (task_id,action,target_ref)):
                 return self.send(400,{"error":"task_action_and_exact_target_required"})
             with connect(DB) as c:
-                cur = c.execute("UPDATE approvals SET consumed_at=?,consumed_by=? WHERE id=? AND task_id=? AND action=? AND target_ref=? AND status='approved' AND consumed_at IS NULL AND ((run_id=?) OR (run_id IS NULL AND ? IS NULL))",
-                    (stamp,session["username"],approval_id,task_id,action,target_ref,run_id,run_id))
-                if not cur.rowcount:
+                consumed = consume_approval_row(c,approval_id,task_id,run_id,action,target_ref,session["username"],stamp)
+                if not consumed:
                     return self.send(409,{"error":"approval_not_approved_mismatched_or_already_consumed"})
                 audit(c,session["username"],"approval.consumed","approval",approval_id,{"task_id":task_id,"run_id":run_id,"action":action,"target_ref":target_ref})
                 enqueue_outbox(c,"approval.consumed",{"approval_id":approval_id,"task_id":task_id,"action":action,"target_ref":target_ref})

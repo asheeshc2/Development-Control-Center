@@ -112,6 +112,26 @@ class Flow(unittest.TestCase):
   consume_body={"task_id":t["id"],"run_id":dispatch["run_id"],"action":"deploy","target_ref":"staging.example.test"}
   status,consumed=self.call("/api/approvals/"+a["id"]+"/consume","POST",consume_body); self.assertEqual(status,200,consumed); self.assertTrue(consumed["consumed"])
   self.assertEqual(self.call("/api/approvals/"+a["id"]+"/consume","POST",consume_body)[0],409)
+  repo="asheeshc2/Development-Control-Center"; pr_target=repo+":feature/test->main"
+  status,pub=self.call("/api/approvals","POST",{"task_id":t["id"],"run_id":dispatch["run_id"],"action":"publish","target_ref":pr_target,"description":"Publish tested feature branch"}); self.assertEqual(status,201)
+  self.assertEqual(self.call("/api/approvals/"+pub["id"],"PATCH",{"status":"approved"})[0],200)
+  real_run=subprocess.run
+  def fake_create(cmd,**kwargs):
+   if cmd[0]=="git": return real_run(cmd,**kwargs)
+   return subprocess.CompletedProcess(cmd,0,"https://github.com/"+repo+"/pull/77\n","")
+  with patch.object(api.subprocess,"run",side_effect=fake_create):
+   status,created_pr=self.call("/api/integrations/github/pr","POST",{"task_id":t["id"],"run_id":dispatch["run_id"],"approval_id":pub["id"],"head":"feature/test","base":"main","title":"Test PR","body":"CI gated test"})
+  self.assertEqual(status,201,created_pr); self.assertTrue(created_pr["approval_consumed"]); self.assertEqual(created_pr["url"],"https://github.com/"+repo+"/pull/77")
+  merge_target=repo+"#77"
+  status,merge_approval=self.call("/api/approvals","POST",{"task_id":t["id"],"run_id":dispatch["run_id"],"action":"merge","target_ref":merge_target,"description":"Merge after CI review"}); self.assertEqual(status,201)
+  self.assertEqual(self.call("/api/approvals/"+merge_approval["id"],"PATCH",{"status":"approved"})[0],200)
+  def fake_merge(cmd,**kwargs):
+   if cmd[0]=="git": return real_run(cmd,**kwargs)
+   if "view" in cmd: return subprocess.CompletedProcess(cmd,0,json.dumps({"state":"OPEN","url":"https://github.com/"+repo+"/pull/77"}),"")
+   return subprocess.CompletedProcess(cmd,0,"Merged pull request #77","" )
+  with patch.object(api.subprocess,"run",side_effect=fake_merge):
+   status,merged=self.call("/api/integrations/github/merge","POST",{"task_id":t["id"],"run_id":dispatch["run_id"],"approval_id":merge_approval["id"],"pr_number":77})
+  self.assertEqual(status,200,merged); self.assertTrue(merged["merged"])
   status,audit=self.call("/api/audit"); self.assertEqual(status,200); self.assertGreaterEqual(len(audit),4)
   status,o=self.call("/api/overview"); self.assertEqual(status,200); self.assertEqual(o["pending_approvals"],0)
   self.assertEqual(self.call("/api/approvals/"+a["id"],"PATCH",{"status":"approved"})[0],409)
