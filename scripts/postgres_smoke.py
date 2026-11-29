@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Small PostgreSQL integration smoke test used by CI."""
 import os
+import json
 from pathlib import Path
 import sys
 
@@ -26,6 +27,15 @@ with server.connect() as conn:
     count = conn.execute("SELECT count(*) FROM projects WHERE id=?", (project_id,)).fetchone()[0]
     if count != 1:
         raise SystemExit("PostgreSQL insert/select failed")
+    usage_id = "ci-smoke-usage-decimal"
+    conn.execute("INSERT INTO usage_records(id,provider,model,input_tokens,output_tokens,cost_usd,usage_source,recorded_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+        (usage_id,"ci","decimal-serialization-test",1200,340,0.0042,"reported","2026-11-29T00:00:00+00:00"))
+    totals = conn.execute("SELECT COALESCE(SUM(input_tokens),0) input_tokens,COALESCE(SUM(output_tokens),0) output_tokens,COALESCE(SUM(cost_usd),0) cost_usd,COUNT(*) records FROM usage_records WHERE id=?", (usage_id,)).fetchone()
+    encoded = json.dumps({"totals": dict(totals)}, default=server.json_default)
+    decoded = json.loads(encoded)
+    if decoded["totals"]["input_tokens"] != 1200 or abs(decoded["totals"]["cost_usd"] - 0.0042) > 1e-9:
+        raise SystemExit("PostgreSQL Decimal usage summary serialization failed")
+    conn.execute("DELETE FROM usage_records WHERE id=?", (usage_id,))
     conn.execute("DELETE FROM projects WHERE id=?", (project_id,))
     conn.commit()
 print("PostgreSQL schema and parameterized CRUD smoke test passed.")

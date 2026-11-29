@@ -1,4 +1,5 @@
 import importlib.util, json, tempfile, threading, unittest, urllib.request, urllib.error, sys, os
+from decimal import Decimal
 from unittest.mock import patch
 import subprocess
 from http.server import ThreadingHTTPServer
@@ -7,6 +8,13 @@ API_PATH=Path(__file__).resolve().parents[1]/"apps/control-center-api/server.py"
 sys.path.insert(0,str(API_PATH.parent))
 spec=importlib.util.spec_from_file_location("cc_server",API_PATH); api=importlib.util.module_from_spec(spec); spec.loader.exec_module(api)
 class Flow(unittest.TestCase):
+ def test_postgres_decimal_json_serialization(self):
+  payload={"totals":{"input_tokens":Decimal("1200"),"output_tokens":Decimal("340"),"cost_usd":Decimal("0.0042")}}
+  encoded=json.dumps(payload,default=api.json_default)
+  decoded=json.loads(encoded)
+  self.assertEqual(decoded["totals"]["input_tokens"],1200)
+  self.assertEqual(decoded["totals"]["output_tokens"],340)
+  self.assertAlmostEqual(decoded["totals"]["cost_usd"],0.0042)
  @classmethod
  def setUpClass(cls):
   cls.tmp=tempfile.TemporaryDirectory(); api.DB=Path(cls.tmp.name)/"test.db"; api.WEB_ORIGINS={"http://control.test"}; api.init()
