@@ -41,6 +41,8 @@ class Flow(unittest.TestCase):
   self.csrf=saved_csrf
   self.assertEqual(self.call("/api/auth/setup","POST",{"username":"secondadmin","password":"Another-long-password-2026"},False)[0],409)
   status,p=self.call("/api/projects","POST",{"name":"Test Engineering Project"}); self.assertEqual(status,201)
+  status,unassigned=self.call("/api/tasks","POST",{"project_id":p["id"],"title":"Not yet dispatched"}); self.assertEqual(status,201)
+  self.assertEqual(self.call("/api/tasks/"+unassigned["id"],"PATCH",{"status":"running"})[0],409)
   status,t=self.call("/api/tasks","POST",{"project_id":p["id"],"title":"Test task","priority":"high"}); self.assertEqual(status,201,t)
   created={"id":"t_hermes_test","status":"ready"}
   with patch.object(api.subprocess,"run",return_value=subprocess.CompletedProcess([],0,json.dumps(created),"")):

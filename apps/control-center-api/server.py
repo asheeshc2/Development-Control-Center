@@ -584,6 +584,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(404, {"error": "task_not_found"})
             if status != current["status"] and status not in transitions.get(current["status"], set()):
                 return self.send(409, {"error": "invalid_task_transition", "from": current["status"], "to": status})
+            if status in ("running", "review", "completed"):
+                acknowledged = c.execute("SELECT 1 FROM runs WHERE task_id=? AND external_id IS NOT NULL LIMIT 1", (tid,)).fetchone()
+                if not acknowledged:
+                    return self.send(409, {"error": "hermes_acknowledgement_required"})
             result_value = b.get("result")
             if result_value is not None and not isinstance(result_value, str):
                 return self.send(400, {"error": "result_must_be_a_string"})

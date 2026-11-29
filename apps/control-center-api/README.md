@@ -15,7 +15,7 @@ Run with python3 apps/control-center-api/server.py. Listens on port 8788. SQLite
 - POST /api/approvals
 - PATCH /api/tasks/{id}, PATCH /api/approvals/{id}
 
-All data endpoints require an authenticated session. All write endpoints require the CSRF token. The Hermes adapter invokes a fixed CLI argument list without a shell; it does not accept arbitrary commands from clients.
+All data endpoints require an authenticated session. All write endpoints require the CSRF token. Manual transitions to running, review or completed require a persisted Hermes task acknowledgement. The Hermes adapter invokes a fixed CLI argument list without a shell; it does not accept arbitrary commands from clients.
 
 ## Hermes configuration
 

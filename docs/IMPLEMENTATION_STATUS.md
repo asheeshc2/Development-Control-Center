@@ -13,7 +13,7 @@
 - Login, logout and one-time admin setup screens in the dashboard.
 - Task-bound approvals require an action and exact target reference; optional run association is validated, duplicate decisions are rejected, and cancelling the decision-note prompt submits nothing.
 - Audit records for project/task creation, task status changes and approval decisions.
-- Task state transitions are validated and existing result text is preserved when an update omits a new result.
+- Task state transitions are validated; running/review/completed require an acknowledged Hermes task, and existing result text is preserved when an update omits a new result.
 - Request JSON must be an object; project/task/approval fields have type and length validation.
 - Hermes Kanban board ai-engineering-control-center and project ai-development-control-center registered without switching away from the existing VRAANS IT Helpdesk board.
 - Runtime task/event/approval contract v1 and automated API tests covering authentication, project/task creation, mocked Hermes dispatch/status sync, approval decisions and audit persistence.

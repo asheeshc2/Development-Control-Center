@@ -10,7 +10,7 @@ Hermes task t_93e752ad reviewed baseline commit 709b370 in an isolated Git workt
 | First-admin setup was not atomic and had no operator proof | Atomic singleton creation added with BEGIN IMMEDIATE and a one-time setup token in data/setup-token (0600), removed after setup. |
 | Cancelling the approval-note prompt still submitted a decision | Fixed: cancel now exits without submitting. |
 | Approvals were not bound to a target/run | Approval now requires a task, action and exact target reference; optional run_id must belong to that task. Enforcement by sensitive-action executors and single-use consumption remain pending. |
-| Task status transitions were arbitrary and result text could be erased | Added an explicit transition graph and preserve existing result when omitted. |
+| Task status transitions were arbitrary and result text could be erased | Added an explicit transition graph, require a Hermes acknowledgement before running/review/completed, and preserve existing result when omitted. |
 | Request body and field types were weakly validated | JSON object-only parsing and validation for project, task and approval inputs added. |
 | Write responses could arrive before SQLite committed | Added explicit commits before sending success responses; repeated flow tests pass. |
 | Test bypassed HTTP session cookie issuance | Test now uses the real setup response cookie and CSRF token. |
