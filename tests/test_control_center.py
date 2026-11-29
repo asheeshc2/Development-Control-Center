@@ -44,10 +44,28 @@ class Flow(unittest.TestCase):
   status,unassigned=self.call("/api/tasks","POST",{"project_id":p["id"],"title":"Not yet dispatched"}); self.assertEqual(status,201)
   self.assertEqual(self.call("/api/tasks/"+unassigned["id"],"PATCH",{"status":"running"})[0],409)
   status,t=self.call("/api/tasks","POST",{"project_id":p["id"],"title":"Test task","priority":"high"}); self.assertEqual(status,201,t)
+  status,recovery_task=self.call("/api/tasks","POST",{"project_id":p["id"],"title":"Recover interrupted dispatch"}); self.assertEqual(status,201)
+  import datetime
+  with api.connect() as c:
+   c.execute("INSERT INTO runs(id,task_id,orchestrator,status,created_at) VALUES(?,?,?,?,?)",("stale-run",recovery_task["id"],"hermes-kanban","pending","2020-01-01T00:00:00+00:00"))
+  recovery_card={"id":"t_hermes_recovered","status":"ready"}
+  with patch.object(api.subprocess,"run",return_value=subprocess.CompletedProcess([],0,json.dumps(recovery_card),"")):
+   status,recovered=self.call("/api/tasks/"+recovery_task["id"]+"/dispatch","POST",{})
+  self.assertEqual(status,202)
+  with api.connect() as c: self.assertEqual(c.execute("SELECT status FROM runs WHERE id='stale-run'").fetchone()["status"],"failed")
   created={"id":"t_hermes_test","status":"ready"}
   with patch.object(api.subprocess,"run",return_value=subprocess.CompletedProcess([],0,json.dumps(created),"")):
    status,dispatch=self.call("/api/tasks/"+t["id"]+"/dispatch","POST",{})
   self.assertEqual(status,202); self.assertEqual(dispatch["hermes_task_id"],"t_hermes_test")
+  with patch.object(api.subprocess,"run") as duplicate_call:
+   status,already=self.call("/api/tasks/"+t["id"]+"/dispatch","POST",{})
+   duplicate_call.assert_not_called()
+  self.assertEqual(status,200); self.assertEqual(already["status"],"already_dispatched")
+  status,failed_task=self.call("/api/tasks","POST",{"project_id":p["id"],"title":"Recover failed Hermes dispatch"}); self.assertEqual(status,201)
+  with patch.object(api.subprocess,"run",return_value=subprocess.CompletedProcess([],1,"","simulated Hermes failure")):
+   status,failure=self.call("/api/tasks/"+failed_task["id"]+"/dispatch","POST",{})
+  self.assertEqual(status,502)
+  with api.connect() as c: self.assertEqual(c.execute("SELECT status FROM runs WHERE task_id=?",(failed_task["id"],)).fetchone()["status"],"failed")
   cards=[{"id":"t_hermes_test","status":"running"}]
   with patch.object(api.subprocess,"run",return_value=subprocess.CompletedProcess([],0,json.dumps(cards),"")):
    status,sync=self.call("/api/integrations/hermes/sync","POST",{})
@@ -58,8 +76,8 @@ class Flow(unittest.TestCase):
   with patch.object(api.subprocess,"run",return_value=subprocess.CompletedProcess([],0,json.dumps(cards),"")):
    status,sync=self.call("/api/integrations/hermes/sync","POST",{})
   self.assertEqual(status,200); self.assertEqual(sync["tasks_updated"],0)
-  status,task_rows=self.call("/api/tasks"); self.assertEqual(task_rows[0]["status"],"completed"); self.assertEqual(task_rows[0]["result"],"verified worker summary")
-  status,runs=self.call("/api/runs"); self.assertEqual(status,200); self.assertEqual(runs[0]["external_id"],"t_hermes_test")
+  status,task_rows=self.call("/api/tasks"); task_row=next(x for x in task_rows if x["id"]==t["id"]); self.assertEqual(task_row["status"],"completed"); self.assertEqual(task_row["result"],"verified worker summary")
+  status,runs=self.call("/api/runs"); self.assertEqual(status,200); run_row=next(x for x in runs if x["external_id"]=="t_hermes_test"); self.assertEqual(run_row["external_id"],"t_hermes_test")
   status,a=self.call("/api/approvals","POST",{"task_id":t["id"],"run_id":dispatch["run_id"],"action":"deploy","target_ref":"staging.example.test","description":"Test gate"}); self.assertEqual(status,201)
   status,items=self.call("/api/approvals"); self.assertEqual(status,200); self.assertEqual(items[0]["status"],"pending")
   status,d=self.call("/api/approvals/"+a["id"],"PATCH",{"status":"approved","decision_note":"Test only"}); self.assertEqual(status,200); self.assertEqual(d["status"],"approved")

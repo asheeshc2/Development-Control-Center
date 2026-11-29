@@ -10,7 +10,7 @@ Run with python3 apps/control-center-api/server.py. Listens on port 8788. SQLite
 - GET /api/overview, /api/projects, /api/tasks, /api/roles, /api/events, /api/runs, /api/approvals, /api/audit
 - GET /api/integrations/hermes/status
 - POST /api/projects, /api/tasks
-- POST /api/tasks/{id}/dispatch — creates an idempotent Hermes Kanban task on the configured board/profile, using an isolated Git worktree.
+- POST /api/tasks/{id}/dispatch — creates an idempotent Hermes Kanban task on the configured board/profile, using an isolated Git worktree. A stale pending dispatch is recovered after 120 seconds and retried idempotently.
 - POST /api/integrations/hermes/sync — manually polls Hermes Kanban and synchronizes local task/run status.
 - POST /api/approvals
 - PATCH /api/tasks/{id}, PATCH /api/approvals/{id}

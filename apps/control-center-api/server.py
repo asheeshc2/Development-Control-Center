@@ -12,7 +12,7 @@ import subprocess
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -441,9 +441,20 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send(404, {"error": "task_not_found"})
                     if task["hermes_task_id"]:
                         return self.send(200, {"id": task_id, "status": "already_dispatched", "hermes_task_id": task["hermes_task_id"]})
-                    active = c.execute("SELECT id FROM runs WHERE task_id=? AND status IN ('pending','dispatching','queued','running')", (task_id,)).fetchone()
+                    active = c.execute("SELECT id,status,created_at FROM runs WHERE task_id=? AND status IN ('pending','dispatching','queued','running') ORDER BY created_at DESC LIMIT 1", (task_id,)).fetchone()
                     if active:
-                        return self.send(409, {"error": "dispatch_already_in_progress"})
+                        stale = False
+                        if active["status"] == "pending":
+                            try:
+                                created_at = datetime.fromisoformat(active["created_at"])
+                                stale = created_at < datetime.now(timezone.utc) - timedelta(seconds=120)
+                            except (TypeError, ValueError):
+                                stale = False
+                        if not stale:
+                            return self.send(409, {"error": "dispatch_already_in_progress"})
+                        c.execute("UPDATE runs SET status='failed',error=?,finished_at=? WHERE id=?",
+                            ("Recovered stale pending dispatch; retry uses the same Hermes idempotency key.",stamp,active["id"]))
+                        audit(c, session["username"], "task.dispatch_recovered", "task", task_id, {"stale_run_id": active["id"]})
                     run_id = str(uuid.uuid4())
                     c.execute("INSERT INTO runs(id,task_id,orchestrator,status,role_id,created_at) VALUES(?,?,?,?,?,?)",
                         (run_id, task_id, "hermes-kanban", "pending", task["role_id"], stamp))

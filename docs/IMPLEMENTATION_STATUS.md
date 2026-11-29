@@ -13,7 +13,7 @@
 - Login, logout and one-time admin setup screens in the dashboard.
 - Task-bound approvals require an action and exact target reference; optional run association is validated, duplicate decisions are rejected, and cancelling the decision-note prompt submits nothing.
 - Audit records for project/task creation, task status changes and approval decisions.
-- Task state transitions are validated; running/review/completed require an acknowledged Hermes task, and existing result text is preserved when an update omits a new result.
+- Task state transitions are validated; running/review/completed require an acknowledged Hermes task, interrupted pending dispatches can be recovered safely, and existing result text is preserved when an update omits a new result.
 - Request JSON must be an object; project/task/approval fields have type and length validation.
 - Hermes Kanban board ai-engineering-control-center and project ai-development-control-center registered without switching away from the existing VRAANS IT Helpdesk board.
 - Runtime task/event/approval contract v1 and automated API tests covering authentication, project/task creation, mocked Hermes dispatch/status sync, approval decisions and audit persistence.
@@ -42,7 +42,7 @@ Open `http://192.168.10.80:8080`. API listens on port 8788.
 ## Hermes integration status
 - POST /api/tasks/{id}/dispatch creates an idempotent Hermes Kanban task, assigns the configured default profile, and requests an isolated worktree.
 - POST /api/integrations/hermes/sync polls the dedicated Hermes board and updates local task/run states. The dashboard exposes Send to Hermes and Sync Hermes controls.
-- Dispatch uses a fixed argument list (no shell), bounded timeout and per-task idempotency key.
+- Dispatch uses a fixed argument list (no shell), bounded timeout and per-task idempotency key. A stale pending dispatch is recovered after 120 seconds and retried with the same idempotency key.
 - Sync is manual; webhook callbacks and automatic polling are not yet enabled.
 
 ## Current Hermes discovery

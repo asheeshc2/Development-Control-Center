@@ -15,6 +15,12 @@ Hermes task t_93e752ad reviewed baseline commit 709b370 in an isolated Git workt
 | Write responses could arrive before SQLite committed | Added explicit commits before sending success responses; repeated flow tests pass. |
 | Test bypassed HTTP session cookie issuance | Test now uses the real setup response cookie and CSRF token. |
 
+## Follow-up verification
+A second Hermes review of commit d54712f confirmed the bootstrap, setup preflight, approval-dialog cancellation, result preservation and commit-before-response fixes. It identified stale pending dispatch recovery and an acknowledgement guard as remaining issues at that commit.
+- Added stale pending-run recovery after 120 seconds; retry uses the same Hermes idempotency key.
+- Added a guard requiring a persisted Hermes acknowledgement before manual transitions to running, review or completed (commit 3eccf77).
+- Approval consumption at the sensitive-action boundary remains unimplemented.
+
 ## Remaining release gates
 1. Enforce approval checks inside the actual merge/publish/deploy/spend/delete execution boundary; never rely on the UI alone.
 2. Add signed/idempotent Hermes callbacks and explicit run acknowledgement/cancellation.
