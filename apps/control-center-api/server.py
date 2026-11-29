@@ -6,7 +6,9 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
+import subprocess
 import threading
 import time
 import uuid
@@ -27,6 +29,11 @@ COOKIE_SECURE = os.environ.get("CC_COOKIE_SECURE", "0").lower() in ("1", "true",
 SESSION_SECONDS = 8 * 60 * 60
 PBKDF2_ITERATIONS = 310_000
 COOKIE_NAME = "cc_session"
+HERMES_BIN = os.environ.get("CC_HERMES_BIN") or shutil.which("hermes") or "/root/.local/bin/hermes"
+HERMES_BOARD = os.environ.get("CC_HERMES_BOARD", "ai-engineering-control-center")
+HERMES_PROJECT = os.environ.get("CC_HERMES_PROJECT", "ai-development-control-center")
+HERMES_PROFILE = os.environ.get("CC_HERMES_PROFILE", "default")
+HERMES_TIMEOUT = 30
 LOCK = threading.Lock()
 LOGIN_FAILURES = {}
 RATE_LIMIT = 5
@@ -52,10 +59,20 @@ def init():
         CREATE TABLE IF NOT EXISTS admin_users(id TEXT PRIMARY KEY,username TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,password_salt TEXT NOT NULL,created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,username TEXT NOT NULL,csrf_hash TEXT NOT NULL,created_at REAL NOT NULL,expires_at REAL NOT NULL,csrf_token TEXT);
         CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id),orchestrator TEXT NOT NULL DEFAULT 'hermes',status TEXT NOT NULL DEFAULT 'pending',role_id TEXT REFERENCES roles(id),model TEXT,started_at TEXT,finished_at TEXT,result TEXT DEFAULT '',error TEXT DEFAULT '',created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY,task_id TEXT REFERENCES tasks(id),run_id TEXT REFERENCES runs(id),action TEXT NOT NULL,description TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',requested_by TEXT NOT NULL,decided_by TEXT,decision_note TEXT,created_at TEXT NOT NULL,decided_at TEXT);
+        CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id),run_id TEXT REFERENCES runs(id),action TEXT NOT NULL,target_ref TEXT NOT NULL,description TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',requested_by TEXT NOT NULL,decided_by TEXT,decision_note TEXT,created_at TEXT NOT NULL,decided_at TEXT);
         CREATE TABLE IF NOT EXISTS audit_events(id TEXT PRIMARY KEY,actor TEXT NOT NULL,action TEXT NOT NULL,entity_type TEXT NOT NULL,entity_id TEXT,details TEXT NOT NULL DEFAULT '{}',created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS role_skills(role_id TEXT NOT NULL REFERENCES roles(id),skill TEXT NOT NULL,PRIMARY KEY(role_id,skill));
         """)
+        approval_columns = {row["name"] for row in c.execute("PRAGMA table_info(approvals)")}
+        if "target_ref" not in approval_columns:
+            c.execute("ALTER TABLE approvals ADD COLUMN target_ref TEXT NOT NULL DEFAULT ''")
+        task_columns = {row["name"] for row in c.execute("PRAGMA table_info(tasks)")}
+        if "hermes_task_id" not in task_columns:
+            c.execute("ALTER TABLE tasks ADD COLUMN hermes_task_id TEXT")
+        run_columns = {row["name"] for row in c.execute("PRAGMA table_info(runs)")}
+        if "external_id" not in run_columns:
+            c.execute("ALTER TABLE runs ADD COLUMN external_id TEXT")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_active_task ON runs(task_id) WHERE status IN ('pending','dispatching','queued','running')")
         session_columns = {row["name"] for row in c.execute("PRAGMA table_info(sessions)")}
         if "csrf_token" not in session_columns:
             c.execute("ALTER TABLE sessions ADD COLUMN csrf_token TEXT")
@@ -74,6 +91,20 @@ def init():
             ]
             for rid,name,desc,skills in roles:
                 c.execute("INSERT INTO roles VALUES(?,?,?,?,?)",(rid,name,desc,json.dumps(skills),now()))
+    if not admin_exists() and not os.environ.get("CC_SETUP_TOKEN"):
+        token_file = DB.parent / "setup-token"
+        if not token_file.exists():
+            token = secrets.token_urlsafe(32)
+            try:
+                fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    f.write(token)
+            except FileExistsError:
+                pass
+        try:
+            token_file.chmod(0o600)
+        except OSError:
+            pass
 
 def password_hash(password, salt):
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PBKDF2_ITERATIONS).hex()
@@ -83,6 +114,35 @@ def audit(c, actor, action, entity_type, entity_id=None, details=None):
         str(uuid.uuid4()), actor, action, entity_type, entity_id,
         json.dumps(details or {}, ensure_ascii=False), now()
     ))
+
+def hermes_cli(args, timeout=HERMES_TIMEOUT):
+    env = os.environ.copy()
+    env.setdefault("HOME", "/root")
+    proc = subprocess.run(
+        [HERMES_BIN, *args], cwd=str(ROOT), env=env,
+        capture_output=True, text=True, timeout=timeout, check=False
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "Hermes command failed")[-3000:])
+    return proc.stdout
+
+def parse_json_output(raw):
+    raw = raw.strip()
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        start = raw.find("{")
+        end = raw.rfind("}")
+        if start >= 0 and end > start:
+            return json.loads(raw[start:end+1])
+        raise ValueError("Hermes returned invalid JSON")
+
+def hermes_status_to_local(status):
+    return {
+        "todo": "queued", "ready": "queued", "scheduled": "queued",
+        "running": "running", "review": "review", "done": "completed",
+        "blocked": "blocked", "archived": "cancelled"
+    }.get(status)
 
 def admin_exists():
     with connect() as c:
@@ -143,7 +203,10 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length", "0"))
             if n < 0 or n > 65536:
                 raise ValueError("invalid_body_size")
-            return json.loads(self.rfile.read(n) or b"{}")
+            data = json.loads(self.rfile.read(n) or b"{}")
+            if not isinstance(data, dict):
+                raise ValueError("json_object_required")
+            return data
         except (ValueError, json.JSONDecodeError):
             raise ValueError("invalid_json")
 
@@ -211,7 +274,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.origin_ok():
             return self.send(403, {"error": "origin_not_allowed"})
         self.send(204, {}, [
-            ("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token"),
+            ("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, X-Setup-Token"),
             ("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS"),
             ("Access-Control-Max-Age", "600"),
         ])
@@ -241,6 +304,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, [dict(x) for x in c.execute("SELECT t.*,p.name project_name,r.name role_name FROM tasks t JOIN projects p ON p.id=t.project_id LEFT JOIN roles r ON r.id=t.role_id ORDER BY t.created_at DESC")])
             if p == "/api/events":
                 return self.send(200, [dict(x) for x in c.execute("SELECT * FROM events ORDER BY created_at DESC LIMIT 100")])
+            if p == "/api/integrations/hermes/status":
+                return self.send(200, {"configured": Path(HERMES_BIN).exists() or shutil.which(HERMES_BIN) is not None,
+                    "board": HERMES_BOARD, "project": HERMES_PROJECT, "profile": HERMES_PROFILE})
             if p == "/api/runs":
                 return self.send(200, [dict(x) for x in c.execute(
                     "SELECT r.*,t.title task_title,p.name project_name,ro.name role_name FROM runs r JOIN tasks t ON t.id=r.task_id JOIN projects p ON p.id=t.project_id LEFT JOIN roles ro ON ro.id=r.role_id ORDER BY r.created_at DESC LIMIT 100")])
@@ -278,14 +344,31 @@ class Handler(BaseHTTPRequestHandler):
             if p.endswith("/setup"):
                 if admin_exists():
                     return self.send(409, {"error": "admin_already_configured"})
+                expected_setup = os.environ.get("CC_SETUP_TOKEN", "")
+                token_file = DB.parent / "setup-token"
+                if not expected_setup and token_file.exists():
+                    expected_setup = token_file.read_text().strip()
+                supplied_setup = self.headers.get("X-Setup-Token", "")
+                if not expected_setup or not supplied_setup or not hmac.compare_digest(expected_setup, supplied_setup):
+                    return self.send(403, {"error": "setup_token_invalid"})
                 if len(password) < 12 or len(password) > 256:
                     return self.send(400, {"error": "password_must_be_12_to_256_characters"})
                 salt = secrets.token_bytes(16)
                 with connect() as c:
+                    c.execute("BEGIN IMMEDIATE")
+                    if c.execute("SELECT 1 FROM admin_users LIMIT 1").fetchone():
+                        c.commit()
+                        return self.send(409, {"error": "admin_already_configured"})
                     c.execute("INSERT INTO admin_users VALUES(?,?,?,?,?)", (
                         str(uuid.uuid4()), username, password_hash(password, salt),
                         salt.hex(), now()
                     ))
+                    c.commit()
+                if not os.environ.get("CC_SETUP_TOKEN"):
+                    try:
+                        (DB.parent / "setup-token").unlink()
+                    except FileNotFoundError:
+                        pass
                 token, csrf = create_session(username)
                 return self.send(201, {"authenticated": True, "username": username, "csrf_token": csrf},
                     [self.session_cookie(token)])
@@ -321,42 +404,136 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.send(400, {"error": "invalid_json"})
         stamp = now()
+        if p == "/api/integrations/hermes/sync":
+            try:
+                raw = hermes_cli(["kanban", "--board", HERMES_BOARD, "list", "--json"])
+                cards = parse_json_output(raw)
+                changed = 0
+                with connect() as c:
+                    for card in cards if isinstance(cards, list) else []:
+                        external_id = card.get("id")
+                        local = hermes_status_to_local(card.get("status"))
+                        if not external_id or not local:
+                            continue
+                        row = c.execute("SELECT id,status FROM tasks WHERE hermes_task_id=?", (external_id,)).fetchone()
+                        if not row:
+                            continue
+                        stamp_sync = now()
+                        if row["status"] != local:
+                            c.execute("UPDATE tasks SET status=?,updated_at=? WHERE id=?", (local, stamp_sync, row["id"]))
+                            c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()), row["id"],
+                                "task."+local, "Hermes status synchronized: "+str(card.get("status")), stamp_sync))
+                            audit(c, "hermes", "task.status_synced", "task", row["id"], {"hermes_task_id": external_id, "status": card.get("status")})
+                            changed += 1
+                        terminal = card.get("status") in ("done", "blocked", "archived")
+                        c.execute("UPDATE runs SET status=?,finished_at=CASE WHEN ? THEN COALESCE(finished_at,?) ELSE finished_at END WHERE task_id=? AND external_id=?",
+                            (card.get("status"), 1 if terminal else 0, stamp_sync, row["id"], external_id))
+                return self.send(200, {"ok": True, "cards_seen": len(cards) if isinstance(cards,list) else 0, "tasks_updated": changed})
+            except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+                return self.send(502, {"error": "hermes_sync_failed", "detail": str(e)[:1000]})
         try:
+            dispatch_bits = p.strip("/").split("/")
+            if len(dispatch_bits) == 4 and dispatch_bits[:2] == ["api", "tasks"] and dispatch_bits[3] == "dispatch":
+                task_id = dispatch_bits[2]
+                with connect() as c:
+                    task = c.execute("SELECT t.*,p.name project_name,r.name role_name,r.description role_description FROM tasks t JOIN projects p ON p.id=t.project_id LEFT JOIN roles r ON r.id=t.role_id WHERE t.id=?", (task_id,)).fetchone()
+                    if not task:
+                        return self.send(404, {"error": "task_not_found"})
+                    if task["hermes_task_id"]:
+                        return self.send(200, {"id": task_id, "status": "already_dispatched", "hermes_task_id": task["hermes_task_id"]})
+                    active = c.execute("SELECT id FROM runs WHERE task_id=? AND status IN ('pending','dispatching','queued','running')", (task_id,)).fetchone()
+                    if active:
+                        return self.send(409, {"error": "dispatch_already_in_progress"})
+                    run_id = str(uuid.uuid4())
+                    c.execute("INSERT INTO runs(id,task_id,orchestrator,status,role_id,created_at) VALUES(?,?,?,?,?,?)",
+                        (run_id, task_id, "hermes-kanban", "pending", task["role_id"], stamp))
+                priority = {"urgent":100,"high":80,"normal":50,"low":20}.get(task["priority"],50)
+                role_context = ("Requested specialist role: "+task["role_name"]+" — "+task["role_description"]+"\n") if task["role_name"] else "Requested specialist role: choose based on task requirements.\n"
+                body_text = ("Control Center task ID: "+task_id+"\nProject: "+task["project_name"]+"\n"+role_context+
+                    "Priority: "+task["priority"]+"\n\nTask description:\n"+(task["description"] or "")+
+                    "\n\nExecution policy: work only in the assigned isolated worktree. Do not merge, publish, deploy, spend money, delete data, or change production. Request human approval for any such action.\n")
+                try:
+                    raw = hermes_cli(["kanban","--board",HERMES_BOARD,"create",task["title"],"--body",body_text,
+                        "--assignee",HERMES_PROFILE,"--workspace","worktree","--project",HERMES_PROJECT,
+                        "--priority",str(priority),"--idempotency-key","control-center-"+task_id,
+                        "--max-runtime","30m","--json"])
+                    card = parse_json_output(raw)
+                    external_id = card.get("id")
+                    if not external_id:
+                        raise ValueError("Hermes response did not include a task id")
+                    with connect() as c:
+                        c.execute("UPDATE tasks SET hermes_task_id=?,updated_at=? WHERE id=?", (external_id,now(),task_id))
+                        c.execute("UPDATE runs SET status=?,external_id=?,result=? WHERE id=?",
+                            (card.get("status","queued"),external_id,json.dumps(card),run_id))
+                        c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()),task_id,"task.dispatched","Dispatched to Hermes Kanban: "+external_id,now()))
+                        audit(c,session["username"],"task.dispatched","task",task_id,{"hermes_task_id":external_id,"run_id":run_id})
+                        c.commit()
+                    return self.send(202, {"id":task_id,"run_id":run_id,"status":card.get("status","queued"),"hermes_task_id":external_id})
+                except (RuntimeError,ValueError,subprocess.TimeoutExpired) as e:
+                    with connect() as c:
+                        c.execute("UPDATE runs SET status='failed',error=?,finished_at=? WHERE id=?", (str(e)[:3000],now(),run_id))
+                        audit(c,session["username"],"task.dispatch_failed","task",task_id,{"error":str(e)[:1000]})
+                        c.commit()
+                    return self.send(502, {"error":"hermes_dispatch_failed","detail":str(e)[:1000]})
             with connect() as c:
                 if p == "/api/projects":
-                    name = (b.get("name") or "").strip()
-                    if not name:
-                        return self.send(400, {"error": "name_required"})
+                    name_value = b.get("name")
+                    description = b.get("description", "")
+                    if not isinstance(name_value, str) or not isinstance(description, str):
+                        return self.send(400, {"error": "name_and_description_must_be_strings"})
+                    name = name_value.strip()
+                    if not name or len(name) > 160 or len(description) > 10000:
+                        return self.send(400, {"error": "name_required_or_field_too_long"})
                     pid = str(uuid.uuid4())
                     c.execute("INSERT INTO projects VALUES(?,?,?,?,?)", (pid, name, b.get("description", ""), "active", stamp))
                     c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()), None, "project.created", "Project created: " + name, stamp))
                     audit(c, session["username"], "project.created", "project", pid, {"name": name})
+                    c.commit()
                     return self.send(201, {"id": pid, "name": name, "status": "active"})
                 if p == "/api/tasks":
-                    title = (b.get("title") or "").strip(); project = b.get("project_id")
-                    if not title or not project:
-                        return self.send(400, {"error": "title_and_project_id_required"})
+                    title_value = b.get("title"); project = b.get("project_id")
+                    description = b.get("description", "")
+                    priority_value = b.get("priority", "normal")
+                    role = b.get("role_id")
+                    if not isinstance(title_value, str) or not isinstance(project, str) or not isinstance(description, str):
+                        return self.send(400, {"error": "title_project_and_description_types_invalid"})
+                    title = title_value.strip()
+                    if not title or len(title) > 240 or len(description) > 20000:
+                        return self.send(400, {"error": "title_required_or_field_too_long"})
+                    if priority_value not in ("low", "normal", "high", "urgent"):
+                        return self.send(400, {"error": "invalid_priority"})
+                    if role is not None and not isinstance(role, str):
+                        return self.send(400, {"error": "invalid_role_id"})
                     if not c.execute("SELECT 1 FROM projects WHERE id=?", (project,)).fetchone():
                         return self.send(404, {"error": "project_not_found"})
-                    tid = str(uuid.uuid4()); role = b.get("role_id")
+                    tid = str(uuid.uuid4())
                     c.execute("INSERT INTO tasks(id,project_id,title,description,status,priority,role_id,result,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (tid, project, title, b.get("description", ""), "queued", b.get("priority", "normal"), role, "", stamp, stamp))
+                        (tid, project, title, description, "queued", priority_value, role, "", stamp, stamp))
                     c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()), tid, "task.queued", "Task queued for orchestrator dispatch", stamp))
                     audit(c, session["username"], "task.created", "task", tid, {"project_id": project, "role_id": role})
-                    return self.send(201, {"id": tid, "status": "queued", "message": "Task stored. Hermes dispatch adapter is not connected yet."})
+                    c.commit()
+                    return self.send(201, {"id": tid, "status": "queued", "message": "Task stored locally. Use the dispatch action to send it to Hermes."})
                 if p == "/api/approvals":
-                    action = str(b.get("action", "")).strip()
-                    description = str(b.get("description", "")).strip()
-                    task_id = b.get("task_id") or None
-                    if not action or not description:
-                        return self.send(400, {"error": "action_and_description_required"})
-                    if task_id and not c.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
+                    action = b.get("action")
+                    description = b.get("description")
+                    target_ref = b.get("target_ref")
+                    task_id = b.get("task_id")
+                    run_id = b.get("run_id") or None
+                    allowed_actions = ("merge", "publish", "deploy", "spend", "delete", "production_change")
+                    if action not in allowed_actions or not isinstance(description, str) or not description.strip() or not isinstance(target_ref, str) or not target_ref.strip() or not isinstance(task_id, str):
+                        return self.send(400, {"error": "task_action_target_and_description_required"})
+                    if len(description) > 10000 or len(target_ref) > 500:
+                        return self.send(400, {"error": "approval_field_too_long"})
+                    if not c.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
                         return self.send(404, {"error": "task_not_found"})
+                    if run_id and not c.execute("SELECT 1 FROM runs WHERE id=? AND task_id=?", (run_id, task_id)).fetchone():
+                        return self.send(400, {"error": "run_does_not_belong_to_task"})
                     aid = str(uuid.uuid4())
-                    c.execute("INSERT INTO approvals(id,task_id,action,description,status,requested_by,created_at) VALUES(?,?,?,?,?,?,?)",
-                        (aid, task_id, action, description, "pending", session["username"], stamp))
-                    audit(c, session["username"], "approval.requested", "approval", aid, {"action": action, "task_id": task_id})
+                    c.execute("INSERT INTO approvals(id,task_id,run_id,action,target_ref,description,status,requested_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (aid, task_id, run_id, action, target_ref.strip(), description.strip(), "pending", session["username"], stamp))
+                    audit(c, session["username"], "approval.requested", "approval", aid, {"action": action, "task_id": task_id, "run_id": run_id, "target_ref": target_ref.strip()})
                     c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()), task_id, "approval.requested", "Approval requested: " + action, stamp))
+                    c.commit()
                     return self.send(201, {"id": aid, "status": "pending"})
         except sqlite3.IntegrityError as e:
             return self.send(400, {"error": "invalid_reference", "detail": str(e)})
@@ -384,18 +561,34 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(409, {"error": "approval_not_pending_or_not_found"})
                 audit(c, session["username"], "approval." + decision, "approval", aid, {"decision_note": str(b.get("decision_note", ""))})
                 c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()), None, "approval." + decision, "Approval " + decision + ": " + aid, now()))
+                c.commit()
             return self.send(200, {"id": aid, "status": decision})
         if len(bits) != 3 or bits[0:2] != ["api", "tasks"]:
             return self.send(404, {"error": "not_found"})
         tid = bits[2]
         status = b.get("status")
-        if status not in ("queued", "running", "completed", "failed", "cancelled"):
+        if status not in ("queued", "running", "review", "blocked", "completed", "failed", "cancelled"):
             return self.send(400, {"error": "invalid_status"})
+        transitions = {
+            "queued": {"running", "blocked", "failed", "cancelled"},
+            "running": {"review", "completed", "blocked", "failed", "cancelled"},
+            "review": {"running", "completed", "failed", "cancelled"},
+            "blocked": {"queued", "cancelled"},
+            "failed": {"queued", "cancelled"},
+            "completed": set(),
+            "cancelled": set(),
+        }
         with connect() as c:
-            cur = c.execute("UPDATE tasks SET status=?,result=?,updated_at=? WHERE id=?",
-                (status, b.get("result", ""), now(), tid))
-            if not cur.rowcount:
+            current = c.execute("SELECT status,result FROM tasks WHERE id=?", (tid,)).fetchone()
+            if not current:
                 return self.send(404, {"error": "task_not_found"})
+            if status != current["status"] and status not in transitions.get(current["status"], set()):
+                return self.send(409, {"error": "invalid_task_transition", "from": current["status"], "to": status})
+            result_value = b.get("result")
+            if result_value is not None and not isinstance(result_value, str):
+                return self.send(400, {"error": "result_must_be_a_string"})
+            cur = c.execute("UPDATE tasks SET status=?,result=COALESCE(?,result),updated_at=? WHERE id=?",
+                (status, result_value, now(), tid))
             c.execute("INSERT INTO events VALUES(?,?,?,?,?)", (str(uuid.uuid4()), tid, "task." + status,
                 b.get("message", "Task status changed to " + status), now()))
             audit(c, session["username"], "task.status_changed", "task", tid, {"status": status})

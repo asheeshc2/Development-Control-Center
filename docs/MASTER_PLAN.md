@@ -165,10 +165,11 @@ Implemented:
 - Dashboard project/task creation, role catalogue, approval requests/decisions, execution-run view, activity feed and audit view.
 - Automated API flow test for authentication, project/task creation, approval decision and audit persistence.
 - Hermes Kanban board ai-engineering-control-center and Hermes project ai-development-control-center registered against /home/itman/agent-army; the existing VRAANS IT Helpdesk board remains the active board.
+- Control Center can dispatch tasks to Hermes Kanban in isolated Git worktrees and manually synchronize Hermes task states.
 - Runtime contract v1 documenting task dispatch, lifecycle events and approval boundaries.
 
 Not yet implemented:
-- Live Control Center to Hermes dispatch and lifecycle synchronization.
+- Automatic Hermes event callbacks and continuous lifecycle synchronization; current synchronization is user-triggered from the dashboard.
 - PostgreSQL migration, n8n workflows, GitHub integration and Obsidian writer.
 - Production deployment hardening, HTTPS reverse proxy, persistent rate limiting, automated CI and full RBAC.
 

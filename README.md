@@ -35,4 +35,4 @@ See `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before implementation.
 Run API flow tests with python3 -m unittest discover -s tests -v.
 
 ## Hermes workspace
-A dedicated Hermes Kanban board (ai-engineering-control-center) and project (ai-development-control-center) are registered for this repository. The existing VRAANS IT Helpdesk board remains untouched and active. Live dispatch from the Control Center is still pending.
+A dedicated Hermes Kanban board (ai-engineering-control-center) and project (ai-development-control-center) are registered for this repository. The existing VRAANS IT Helpdesk board remains untouched and active. The Control Center can dispatch tasks to Hermes Kanban in isolated worktrees and manually synchronize status. Automatic callbacks and role-to-profile mapping remain pending.

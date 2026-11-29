@@ -26,7 +26,7 @@ Hermes reports events with contract_version, event_id (idempotency key), task_id
 The adapter must authenticate callbacks with a rotating shared secret or signed requests, reject replayed event IDs, enforce payload size limits, and never accept arbitrary shell commands from callbacks.
 
 ## Approval boundary
-Approval records are decisions, not execution permissions by themselves. Hermes must check an approved action and matching task/run before performing a sensitive operation. Approval is single-use and scoped to the requested action and target.
+Approval records are scoped decisions, not execution permissions by themselves. Before any sensitive operation is enabled, the executor must verify an approved action, matching task/run and exact target, then atomically consume that approval. This enforcement/consumption is a release gate and is not yet implemented.
 
 ## Current implementation boundary
 The current API has local SQLite records for tasks, runs, approvals and audit. Hermes dispatch/callback is not yet connected. Do not mark a task as running or create a run until an actual Hermes execution is acknowledged.
