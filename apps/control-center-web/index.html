@@ -15,7 +15,7 @@
 <div class="layout"><section class="panel"><h2>Integrations</h2><div id="integrationList" class="empty">Loading integration status…</div><div class="row"><button id="syncProfiles" type="button">Sync Hermes profiles</button><button id="testN8n" type="button">Test n8n webhook</button><button id="flushN8n" type="button">Deliver queued events</button></div></section><section class="panel"><h2>Model usage</h2><div id="usageSummary" class="empty">No usage data reported yet.</div><button id="syncUsage" type="button">Sync Hermes usage</button></section></div>
 <section class="panel" style="margin-top:16px"><h2>Hermes profiles & specialist routing</h2><div id="agentProfileList" class="empty">Sync Hermes profiles to configure role routing.</div></section></main>
 <script>
-const API=location.protocol+'//'+location.hostname+':8788';let csrfToken='';let setupMode=false;
+const API=location.origin;let csrfToken='';let setupMode=false;
 async function req(path,opts={}){const headers={'Content-Type':'application/json',...(opts.headers||{})};if(csrfToken&&opts.method&&opts.method!=='GET')headers['X-CSRF-Token']=csrfToken;const r=await fetch(API+path,{...opts,headers,credentials:'include'});let d={};try{d=await r.json()}catch{}if(!r.ok)throw Error(d.error||r.statusText);return d}
 function el(id,v){document.getElementById(id).textContent=v}
 function item(title,sub,status){return '<div class="item"><div class="tasktitle">'+esc(title)+'</div><small>'+esc(sub||'')+'</small> <span class="pill">'+esc(status||'')+'</span></div>'}
