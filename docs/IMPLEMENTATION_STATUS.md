@@ -19,7 +19,7 @@
 
 ## Deployment and remaining release gates
 
-- Current API uses PostgreSQL and is running on port 8788; dashboard is served on port 8080.
+- Current API uses PostgreSQL and is running on port 8788; dashboard is served on port 8080. Both API and dashboard are enabled as systemd services and start automatically after reboot.
 - PostgreSQL container uses a dedicated data volume and loopback-only host port 55432.
 - n8n workflow is active; outbox delivery is at-least-once. Downstream notification nodes (email/chat) need destination accounts and credentials.
 - Obsidian export path is /opt/obsidian-vault/AI-Development-Control-Center.

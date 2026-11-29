@@ -38,3 +38,5 @@ Run API flow tests with env -u CC_DATABASE_URL python3 -m unittest discover -s t
 A dedicated Hermes Kanban board (ai-engineering-control-center) and project (ai-development-control-center) are registered for this repository. The existing VRAANS IT Helpdesk board remains untouched and active. The Control Center can dispatch tasks to Hermes Kanban in isolated worktrees and manually synchronize status. Automatic callbacks and role-to-profile mapping remain pending.
 
 GitHub PR creation and squash merge are exposed in the dashboard and require matching single-use approvals. Main is protected by required PR and CI checks. See docs/GITHUB.md.
+
+The API and dashboard run as enabled systemd services. See docs/DEPLOYMENT.md.
