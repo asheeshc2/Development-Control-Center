@@ -1,0 +1,23 @@
+[Unit]
+Description=AI Development Control Center API
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/home/itman/agent-army
+EnvironmentFile=/home/itman/agent-army/data/control-center.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/itman/agent-army/.venv/bin/python /home/itman/agent-army/apps/control-center-api/server.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/home/itman/agent-army/data /home/itman/agent-army/.worktrees /root/.hermes /opt/obsidian-vault
+
+[Install]
+WantedBy=multi-user.target
