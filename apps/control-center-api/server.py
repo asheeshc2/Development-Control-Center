@@ -15,6 +15,7 @@ import uuid
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone, timedelta
+from decimal import Decimal
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -44,6 +45,14 @@ RATE_WINDOW = 15 * 60
 
 def connect(db_path=None):
     return db_connect(db_path or DB)
+
+def json_default(value):
+    """Serialize PostgreSQL aggregate numerics without losing integer token counts."""
+    if isinstance(value, Decimal):
+        if value == value.to_integral_value():
+            return int(value)
+        return float(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 def now():
     return datetime.now(timezone.utc).isoformat()
@@ -380,7 +389,7 @@ class Handler(BaseHTTPRequestHandler):
         return []
 
     def send(self, status, obj, headers=None):
-        raw = b"" if status == 204 else json.dumps(obj).encode()
+        raw = b"" if status == 204 else json.dumps(obj, default=json_default).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
